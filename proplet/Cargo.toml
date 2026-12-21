@@ -14,9 +14,9 @@ webpki-roots = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.1"
-wasmtime = { version = "50.0.0", features = ["component-model", "async", "wave"] }
-wasmtime-wasi = "50.0.0"
-wasmtime-wasi-http = "50.0.0"
+wasmtime = { version = "51.0.2", features = ["component-model", "async", "wave"] }
+wasmtime-wasi = "51.0.2"
+wasmtime-wasi-http = "51.0.2"
 hyper = { version = "1.11", features = ["full"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 uuid = { version = "1.26", features = ["v4", "serde"] }
@@ -62,7 +62,7 @@ kbs_protocol = { git = "https://github.com/rodneyosodo/guest-components", branch
   "background_check",
   "rust-crypto",
 ], default-features = false }
-oci-client = { version = "0.17.0", default-features = false, features = ["rustls-tls"] }
+oci-client = { version = "0.19.0", default-features = false, features = ["rustls-tls"] }
 oci-spec = { version = "0.10.0" }
 resource_uri = { git = "https://github.com/rodneyosodo/guest-components", branch = "enable-wasm-workloads" }
 hex = { version = "0.4" }
@@ -77,10 +77,10 @@ elastic-tee-hal = { git = "https://github.com/elasticproject-eu/wasmhal", branch
   "amd-sev",
   "intel-tdx",
 ] }
-wasm-wave = "0.261.0"
+wasm-wave = "0.263.0"
 
 # ELASTIC WasmHAL-Hardware: wasi-usb
-wasmtime-wasi-usb = "50.0.0"
+wasmtime-wasi-usb = "51.0.0"
 
 # ELASTIC Wasi Security
 elastic-wasi-security = { git = "https://github.com/elasticproject-eu/wasi-security", rev = "ee83c55a2186cbaea0f1a86bf0cce7298cd42b05" }
