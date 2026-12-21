@@ -11,11 +11,11 @@ use anyhow::{Context, Result};
 use dlopen2::wrapper::Container;
 use elastic_wasi_security::{WasiSecurity, WasiSecurityProvider, WasmWorkloadMetadata};
 use reqwest::Client as HttpClient;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use sysinfo::System;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::Instant;
 use tracing::{Instrument, debug, error, info, warn};
 
@@ -54,6 +54,149 @@ impl ChunkAssemblyState {
     }
 }
 
+#[derive(Debug)]
+struct CachedArtifact {
+    data: Arc<Vec<u8>>,
+    inserted_at: Instant,
+}
+
+#[derive(Debug)]
+struct ArtifactCache {
+    enabled: bool,
+    max_bytes: usize,
+    ttl: Duration,
+    entries: HashMap<String, CachedArtifact>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl ArtifactCache {
+    fn new(enabled: bool, max_bytes: usize, ttl: Duration) -> Self {
+        Self {
+            enabled: enabled && max_bytes > 0,
+            max_bytes,
+            ttl,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.data.len());
+            self.order.retain(|existing| existing != key);
+        }
+    }
+
+    fn touch(&mut self, key: &str) {
+        if let Some(position) = self.order.iter().position(|existing| existing == key)
+            && let Some(existing) = self.order.remove(position)
+        {
+            self.order.push_back(existing);
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<Vec<u8>> {
+        if !self.enabled {
+            return None;
+        }
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|entry| !self.ttl.is_zero() && entry.inserted_at.elapsed() > self.ttl);
+        if expired {
+            self.remove(key);
+            return None;
+        }
+        let data = self
+            .entries
+            .get(key)
+            .map(|entry| entry.data.as_ref().clone())?;
+        self.touch(key);
+        Some(data)
+    }
+
+    fn put(&mut self, key: String, data: Vec<u8>) {
+        if !self.enabled || data.len() > self.max_bytes {
+            return;
+        }
+        self.remove(&key);
+        self.total_bytes += data.len();
+        self.entries.insert(
+            key.clone(),
+            CachedArtifact {
+                data: Arc::new(data),
+                inserted_at: Instant::now(),
+            },
+        );
+        self.order.push_back(key);
+        while self.total_bytes > self.max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.data.len());
+            }
+        }
+    }
+}
+
+fn build_discovery_metadata(config: &PropletConfig) -> PropletMetadata {
+    let (ip, environment, os, hostname, cpu_arch, total_memory_bytes) =
+        if config.collect_system_info {
+            let ip = std::net::UdpSocket::bind("0.0.0.0:0")
+                .and_then(|s| {
+                    s.connect("8.8.8.8:80")?;
+                    s.local_addr()
+                })
+                .ok()
+                .map(|addr| addr.ip().to_string());
+
+            let environment = if std::path::Path::new("/.dockerenv").exists() {
+                "docker".to_string()
+            } else {
+                "binary".to_string()
+            };
+
+            let mut sys = System::new().expect("failed to initialize system information");
+            sys.refresh_memory();
+            let hostname = System::host_name().ok();
+            let total_memory_bytes = sys.total_memory();
+
+            (
+                ip,
+                environment,
+                std::env::consts::OS.to_string(),
+                hostname,
+                std::env::consts::ARCH.to_string(),
+                total_memory_bytes,
+            )
+        } else {
+            (None, String::new(), String::new(), None, String::new(), 0)
+        };
+
+    let proplet_version = env!("CARGO_PKG_VERSION").to_string();
+    let wasm_runtime = match &config.external_wasm_runtime {
+        Some(rt) => rt.clone(),
+        None => "wasmtime-internal".to_string(),
+    };
+
+    PropletMetadata {
+        description: config.description.clone(),
+        tags: config.tags.clone(),
+        location: config.location.clone(),
+        ip,
+        environment,
+        os,
+        hostname,
+        cpu_arch,
+        total_memory_bytes,
+        proplet_version,
+        wasm_runtime,
+    }
+}
+
 pub struct PropletService {
     config: PropletConfig,
     proplet: Arc<Mutex<Proplet>>,
@@ -61,6 +204,9 @@ pub struct PropletService {
     runtime: Arc<dyn Runtime>,
     tee_runtime: Option<Arc<dyn Runtime>>,
     chunk_assembly: Arc<Mutex<HashMap<String, ChunkAssemblyState>>>,
+    chunk_ready_tx: watch::Sender<u64>,
+    artifact_cache: Arc<Mutex<ArtifactCache>>,
+    discovery_metadata: PropletMetadata,
     running_tasks: Arc<Mutex<HashMap<String, TaskState>>>,
     monitor: Arc<SystemMonitor>,
     metrics_collector: Arc<Mutex<MetricsCollector>>,
@@ -87,6 +233,13 @@ impl PropletService {
             config.http_tls_ca_cert.as_deref(),
             config.http_tls_insecure_skip_verify,
         );
+        let discovery_metadata = build_discovery_metadata(&config);
+        let (chunk_ready_tx, _) = watch::channel(0u64);
+        let artifact_cache = Arc::new(Mutex::new(ArtifactCache::new(
+            config.artifact_cache_enabled,
+            config.artifact_cache_max_bytes,
+            config.artifact_cache_ttl(),
+        )));
 
         let service = Self {
             config,
@@ -95,6 +248,9 @@ impl PropletService {
             runtime,
             tee_runtime: None,
             chunk_assembly: Arc::new(Mutex::new(HashMap::new())),
+            chunk_ready_tx,
+            artifact_cache,
+            discovery_metadata,
             running_tasks: Arc::new(Mutex::new(HashMap::new())),
             monitor,
             metrics_collector,
@@ -123,6 +279,13 @@ impl PropletService {
             config.http_tls_ca_cert.as_deref(),
             config.http_tls_insecure_skip_verify,
         );
+        let discovery_metadata = build_discovery_metadata(&config);
+        let (chunk_ready_tx, _) = watch::channel(0u64);
+        let artifact_cache = Arc::new(Mutex::new(ArtifactCache::new(
+            config.artifact_cache_enabled,
+            config.artifact_cache_max_bytes,
+            config.artifact_cache_ttl(),
+        )));
 
         let service = Self {
             config,
@@ -131,6 +294,9 @@ impl PropletService {
             runtime,
             tee_runtime: Some(tee_runtime),
             chunk_assembly: Arc::new(Mutex::new(HashMap::new())),
+            chunk_ready_tx,
+            artifact_cache,
+            discovery_metadata,
             running_tasks: Arc::new(Mutex::new(HashMap::new())),
             monitor,
             metrics_collector,
@@ -246,46 +412,6 @@ impl PropletService {
     }
 
     async fn publish_discovery(&self) -> Result<()> {
-        let (ip, environment, os, hostname, cpu_arch, total_memory_bytes) =
-            if self.config.collect_system_info {
-                let ip = std::net::UdpSocket::bind("0.0.0.0:0")
-                    .and_then(|s| {
-                        s.connect("8.8.8.8:80")?;
-                        s.local_addr()
-                    })
-                    .ok()
-                    .map(|addr| addr.ip().to_string());
-
-                let environment = if std::path::Path::new("/.dockerenv").exists() {
-                    "docker".to_string()
-                } else {
-                    "binary".to_string()
-                };
-
-                let mut sys = System::new_all().expect("failed to initialize system information");
-                sys.refresh_all();
-                let hostname = System::host_name().ok();
-                let total_memory_bytes = sys.total_memory();
-
-                (
-                    ip,
-                    environment,
-                    std::env::consts::OS.to_string(),
-                    hostname,
-                    std::env::consts::ARCH.to_string(),
-                    total_memory_bytes,
-                )
-            } else {
-                (None, String::new(), String::new(), None, String::new(), 0)
-            };
-
-        let proplet_version = env!("CARGO_PKG_VERSION").to_string();
-
-        let wasm_runtime = match &self.config.external_wasm_runtime {
-            Some(rt) => rt.clone(),
-            None => "wasmtime-internal".to_string(),
-        };
-
         let discovery = DiscoveryMessage {
             proplet_id: self.config.entity_id.clone(),
             namespace: self
@@ -293,19 +419,7 @@ impl PropletService {
                 .k8s_namespace
                 .clone()
                 .unwrap_or_else(|| "default".to_string()),
-            metadata: PropletMetadata {
-                description: self.config.description.clone(),
-                tags: self.config.tags.clone(),
-                location: self.config.location.clone(),
-                ip,
-                environment,
-                os,
-                hostname,
-                cpu_arch,
-                total_memory_bytes,
-                proplet_version,
-                wasm_runtime,
-            },
+            metadata: self.discovery_metadata.clone(),
         };
 
         let topic = build_topic(
@@ -719,49 +833,60 @@ impl PropletService {
                 Vec::new()
             } else if req.image_url.starts_with("http://") || req.image_url.starts_with("https://")
             {
-                match self.fetch_wasm_from_http(&req.image_url).await {
-                    Ok(binary) => {
-                        self.metrics.wasm_fetch_bytes.inc_by(binary.len() as u64);
-                        binary
-                    }
-                    Err(e) => {
-                        error!("Failed to fetch wasm for task {}: {}", req.id, e);
-                        self.running_tasks.lock().await.remove(&req.id);
-                        self.metrics.tasks_failed.inc();
-                        self.metrics.tasks_running.dec();
-                        self.publish_result(&req.id, Vec::new(), Some(e.to_string()))
-                            .await?;
-                        return Err(e);
+                if let Some(binary) = self.cached_artifact(&req.image_url).await {
+                    info!("Using cached wasm artifact for {}", req.image_url);
+                    binary
+                } else {
+                    match self.fetch_wasm_from_http(&req.image_url).await {
+                        Ok(binary) => {
+                            self.store_artifact(&req.image_url, &binary).await;
+                            self.metrics.wasm_fetch_bytes.inc_by(binary.len() as u64);
+                            binary
+                        }
+                        Err(e) => {
+                            error!("Failed to fetch wasm for task {}: {}", req.id, e);
+                            self.running_tasks.lock().await.remove(&req.id);
+                            self.metrics.tasks_failed.inc();
+                            self.metrics.tasks_running.dec();
+                            self.publish_result(&req.id, Vec::new(), Some(e.to_string()))
+                                .await?;
+                            return Err(e);
+                        }
                     }
                 }
             } else {
-                info!("Requesting binary from registry: {}", req.image_url);
-                if let Err(e) = self.request_binary_from_registry(&req.image_url).await {
-                    error!(
-                        "Failed to request binary from registry for task {}: {}",
-                        req.id, e
-                    );
-                    self.running_tasks.lock().await.remove(&req.id);
-                    self.metrics.tasks_failed.inc();
-                    self.metrics.tasks_running.dec();
-                    self.publish_result(&req.id, Vec::new(), Some(e.to_string()))
-                        .await?;
-                    return Err(e);
-                }
-
-                match self.wait_for_binary(&req.image_url).await {
-                    Ok(binary) => {
-                        self.metrics.wasm_fetch_bytes.inc_by(binary.len() as u64);
-                        binary
-                    }
-                    Err(e) => {
-                        error!("Failed to get binary for task {}: {}", req.id, e);
+                if let Some(binary) = self.cached_artifact(&req.image_url).await {
+                    info!("Using cached wasm artifact for {}", req.image_url);
+                    binary
+                } else {
+                    info!("Requesting binary from registry: {}", req.image_url);
+                    if let Err(e) = self.request_binary_from_registry(&req.image_url).await {
+                        error!(
+                            "Failed to request binary from registry for task {}: {}",
+                            req.id, e
+                        );
                         self.running_tasks.lock().await.remove(&req.id);
                         self.metrics.tasks_failed.inc();
                         self.metrics.tasks_running.dec();
                         self.publish_result(&req.id, Vec::new(), Some(e.to_string()))
                             .await?;
                         return Err(e);
+                    }
+
+                    match self.wait_for_binary(&req.image_url).await {
+                        Ok(binary) => {
+                            self.metrics.wasm_fetch_bytes.inc_by(binary.len() as u64);
+                            binary
+                        }
+                        Err(e) => {
+                            error!("Failed to get binary for task {}: {}", req.id, e);
+                            self.running_tasks.lock().await.remove(&req.id);
+                            self.metrics.tasks_failed.inc();
+                            self.metrics.tasks_running.dec();
+                            self.publish_result(&req.id, Vec::new(), Some(e.to_string()))
+                                .await?;
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -1435,6 +1560,14 @@ impl PropletService {
             );
         }
 
+        let complete = state.is_complete();
+        drop(assembly);
+        if complete {
+            self.chunk_ready_tx.send_modify(|version| {
+                *version = version.wrapping_add(1);
+            });
+        }
+
         Ok(())
     }
 
@@ -1459,22 +1592,46 @@ impl PropletService {
         Ok(())
     }
 
+    async fn cached_artifact(&self, app_name: &str) -> Option<Vec<u8>> {
+        self.artifact_cache.lock().await.get(app_name)
+    }
+
+    async fn store_artifact(&self, app_name: &str, data: &[u8]) {
+        self.artifact_cache
+            .lock()
+            .await
+            .put(app_name.to_string(), data.to_vec());
+    }
+
     async fn wait_for_binary(&self, app_name: &str) -> Result<Vec<u8>> {
-        let timeout = tokio::time::Duration::from_secs(60);
+        let timeout = self.config.chunk_wait_timeout();
         let start = tokio::time::Instant::now();
-        let polling_interval = tokio::time::Duration::from_secs(5);
+        let mut ready_rx = self.chunk_ready_tx.subscribe();
 
         loop {
-            if start.elapsed() > timeout {
-                return Err(anyhow::anyhow!("Timeout waiting for binary chunks"));
-            }
-
-            let assembled = self.try_assemble_chunks(app_name).await?;
-            if let Some(binary) = assembled {
+            if let Some(binary) = self.cached_artifact(app_name).await {
                 return Ok(binary);
             }
 
-            tokio::time::sleep(polling_interval).await;
+            if let Some(binary) = self.try_assemble_chunks(app_name).await? {
+                return Ok(binary);
+            }
+
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(anyhow::anyhow!("Timeout waiting for binary chunks"));
+            }
+
+            tokio::select! {
+                changed = ready_rx.changed() => {
+                    if changed.is_err() {
+                        return Err(anyhow::anyhow!("Timeout waiting for binary chunks"));
+                    }
+                }
+                _ = tokio::time::sleep(remaining) => {
+                    return Err(anyhow::anyhow!("Timeout waiting for binary chunks"));
+                }
+            }
         }
     }
 
@@ -1483,22 +1640,34 @@ impl PropletService {
     }
 
     async fn try_assemble_chunks(&self, app_name: &str) -> Result<Option<Vec<u8>>> {
-        let mut assembly = self.chunk_assembly.lock().await;
+        let assembled = {
+            let mut assembly = self.chunk_assembly.lock().await;
 
-        if let Some(state) = assembly.get(app_name)
-            && state.is_complete()
-        {
-            let binary = state.assemble();
+            if let Some(state) = assembly.get(app_name)
+                && state.is_complete()
+            {
+                let binary = state.assemble();
 
-            info!(
-                "Assembled binary for app '{}', size: {} bytes from {} chunks",
-                app_name,
-                binary.len(),
-                state.total_chunks
-            );
+                info!(
+                    "Assembled binary for app '{}', size: {} bytes from {} chunks",
+                    app_name,
+                    binary.len(),
+                    state.total_chunks
+                );
 
-            assembly.remove(app_name);
+                assembly.remove(app_name);
 
+                Some(binary)
+            } else {
+                None
+            }
+        };
+
+        if let Some(binary) = assembled {
+            self.store_artifact(app_name, &binary).await;
+            self.chunk_ready_tx.send_modify(|version| {
+                *version = version.wrapping_add(1);
+            });
             return Ok(Some(binary));
         }
 
@@ -1933,5 +2102,164 @@ mod tests {
         let result = fetch_wasm_from_http(&make_client(), &server.uri()).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("size limit"));
+    }
+
+    #[test]
+    fn test_artifact_cache_lru_and_size_limit() {
+        let mut cache = ArtifactCache::new(true, 8, Duration::from_secs(60));
+        cache.put("a".to_string(), vec![1, 2, 3, 4]);
+        cache.put("b".to_string(), vec![5, 6, 7, 8]);
+        assert_eq!(cache.get("a"), Some(vec![1, 2, 3, 4]));
+        assert_eq!(cache.total_bytes, 8);
+
+        // "a" was just used, so "b" is the least recently used entry and is evicted.
+        cache.put("c".to_string(), vec![9, 10, 11, 12]);
+        assert_eq!(cache.get("b"), None);
+        assert_eq!(cache.get("a"), Some(vec![1, 2, 3, 4]));
+        assert_eq!(cache.get("c"), Some(vec![9, 10, 11, 12]));
+        assert_eq!(cache.total_bytes, 8);
+
+        // Entries larger than the configured budget are not cached.
+        cache.put("too-big".to_string(), vec![0; 9]);
+        assert_eq!(cache.get("too-big"), None);
+        assert_eq!(cache.total_bytes, 8);
+    }
+
+    #[tokio::test]
+    async fn test_artifact_cache_ttl_expiry() {
+        let mut cache = ArtifactCache::new(true, 1024, Duration::from_millis(10));
+        cache.put("a".to_string(), vec![1, 2, 3]);
+        assert_eq!(cache.get("a"), Some(vec![1, 2, 3]));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(cache.get("a"), None);
+        assert_eq!(cache.total_bytes, 0);
+    }
+
+    #[test]
+    fn test_artifact_cache_disabled() {
+        let mut cache = ArtifactCache::new(false, 1024, Duration::from_secs(60));
+        cache.put("a".to_string(), vec![1, 2, 3]);
+        assert_eq!(cache.get("a"), None);
+        assert_eq!(cache.total_bytes, 0);
+    }
+
+    struct TestRuntime;
+
+    #[async_trait::async_trait]
+    impl Runtime for TestRuntime {
+        async fn start_app(&self, _ctx: RuntimeContext, _config: StartConfig) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        async fn stop_app(&self, _id: String) -> Result<()> {
+            Ok(())
+        }
+
+        async fn get_pid(&self, _id: &str) -> Result<Option<u32>> {
+            Ok(None)
+        }
+    }
+
+    async fn make_test_service(mut config: PropletConfig) -> Arc<PropletService> {
+        config.tenant_id = "tenant".to_string();
+        config.channel_id = "channel".to_string();
+        config.entity_id = "proplet".to_string();
+        config.api_key = "key".to_string();
+        config.collect_system_info = false;
+        let mqtt_config = crate::mqtt::MqttConfig {
+            address: "tcp://127.0.0.1:1883".to_string(),
+            entity_id: "test".to_string(),
+            timeout: Duration::from_secs(1),
+            qos: rumqttc::QoS::AtMostOnce,
+            keep_alive: Duration::from_secs(30),
+            max_packet_size: 1024,
+            inflight: 10,
+            request_channel_capacity: 10,
+            username: "user".to_string(),
+            password: "pass".to_string(),
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            tls_insecure_skip_verify: false,
+        };
+        let (pubsub, _eventloop) = PubSub::new(mqtt_config).await.unwrap();
+        let metrics = Arc::new(PropletMetrics::new().unwrap());
+        Arc::new(PropletService::new(
+            config,
+            pubsub,
+            Arc::new(TestRuntime),
+            None,
+            metrics,
+        ))
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_binary_wakes_on_chunk_completion() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let config = PropletConfig {
+            chunk_wait_timeout: 2,
+            artifact_cache_enabled: false,
+            ..Default::default()
+        };
+        let svc = make_test_service(config).await;
+
+        let started = tokio::time::Instant::now();
+        let waiter = {
+            let svc = svc.clone();
+            tokio::spawn(async move { svc.wait_for_binary("workloads/app").await })
+        };
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for (idx, data) in [
+            (0usize, b"hello".as_slice()),
+            (1usize, b" world".as_slice()),
+        ] {
+            let payload = serde_json::json!({
+                "app_name": "workloads/app",
+                "chunk_idx": idx,
+                "total_chunks": 2,
+                "data": STANDARD.encode(data),
+            })
+            .to_string()
+            .into_bytes();
+            svc.handle_chunk(MqttMessage {
+                topic: "m/tenant/c/channel/registry/server".to_string(),
+                payload,
+                is_reconnect: false,
+            })
+            .await
+            .unwrap();
+        }
+
+        let binary = tokio::time::timeout(Duration::from_millis(500), waiter)
+            .await
+            .expect("wait_for_binary should wake immediately when chunks complete")
+            .unwrap()
+            .unwrap();
+        assert_eq!(binary, b"hello world");
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_binary_uses_cached_artifact() {
+        let config = PropletConfig {
+            chunk_wait_timeout: 1,
+            artifact_cache_enabled: true,
+            artifact_cache_max_bytes: 1024,
+            artifact_cache_ttl: 60,
+            ..Default::default()
+        };
+        let svc = make_test_service(config).await;
+
+        svc.store_artifact("workloads/app", b"cached").await;
+        let binary = tokio::time::timeout(
+            Duration::from_millis(100),
+            svc.wait_for_binary("workloads/app"),
+        )
+        .await
+        .expect("cached artifact should be returned immediately")
+        .unwrap();
+        assert_eq!(binary, b"cached");
     }
 }

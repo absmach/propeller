@@ -37,6 +37,10 @@ cargo build --release
 | `PROPLET_KBS_URI`               | Key Broker Service URL (required for encrypted workloads)   |                        |
 | `PROPLET_AA_CONFIG_PATH`        | Path to the Attestation Agent config file (`.toml`/`.json`) |                        |
 | `PROPLET_LAYER_STORE_PATH`      | OCI layer cache path                                        | `/tmp/proplet/layers`  |
+| `PROPLET_CHUNK_WAIT_TIMEOUT`    | Timeout waiting for artifact chunks (seconds)               | `60`                   |
+| `PROPLET_ARTIFACT_CACHE_ENABLED`| Cache fetched Wasm artifacts in memory across tasks         | `true`                 |
+| `PROPLET_ARTIFACT_CACHE_MAX_BYTES` | Maximum in-memory artifact cache size in bytes           | `16777216` (16 MiB)    |
+| `PROPLET_ARTIFACT_CACHE_TTL`    | Artifact cache entry lifetime in seconds (`0` = no expiry)   | `300`                  |
 
 ## Run without TEE
 

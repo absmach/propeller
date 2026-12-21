@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
-use sysinfo::System;
+use sysinfo::{
+    CpuRefreshKind, MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CpuMetrics {
@@ -32,17 +34,33 @@ pub struct MemoryMetrics {
 
 pub struct MetricsCollector {
     system: System,
+    pid: Option<sysinfo::Pid>,
 }
 
 impl MetricsCollector {
     pub fn new() -> Self {
+        let system = System::new_with_specifics(
+            RefreshKind::nothing()
+                .with_cpu(CpuRefreshKind::everything())
+                .with_memory(MemoryRefreshKind::everything()),
+        )
+        .expect("failed to initialize system information");
+
         Self {
-            system: System::new_all().expect("failed to initialize system information"),
+            system,
+            pid: sysinfo::get_current_pid().ok(),
         }
     }
 
     pub fn collect(&mut self) -> (CpuMetrics, MemoryMetrics) {
-        self.system.refresh_all();
+        if let Some(pid) = self.pid {
+            self.system.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&[pid]),
+                true,
+                ProcessRefreshKind::nothing().with_memory(),
+            );
+        }
+        self.system.refresh_cpu_usage();
 
         let cpu = self.collect_cpu_metrics();
         let memory = self.collect_memory_metrics();
@@ -122,7 +140,7 @@ impl MetricsCollector {
     fn collect_memory_metrics(&mut self) -> MemoryMetrics {
         let mut mem_metrics = MemoryMetrics::default();
 
-        if let Ok(pid) = sysinfo::get_current_pid()
+        if let Some(pid) = self.pid
             && let Some(process) = self.system.process(pid)
         {
             mem_metrics.rss_bytes = process.memory();

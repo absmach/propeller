@@ -33,7 +33,11 @@ impl Proplet {
     pub fn set_alive(&mut self, alive: bool) {
         self.alive = alive;
         if alive {
+            const ALIVE_HISTORY_LIMIT: usize = 10;
             self.alive_history.push(SystemTime::now());
+            if self.alive_history.len() > ALIVE_HISTORY_LIMIT {
+                self.alive_history.remove(0);
+            }
         }
     }
 }
