@@ -36,7 +36,7 @@ func newHandlerService(t *testing.T) (*service, storage.PropletRepository) {
 	return handler, repos.Proplets
 }
 
-const testPropletVersion = "0.6.3"
+const testPropletVersion = "0.6.4"
 
 func discoveryMsg(id, hostname string) map[string]any {
 	return map[string]any{

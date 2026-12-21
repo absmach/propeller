@@ -115,11 +115,11 @@ dependencies = [
 
 [[package]]
 name = "propeller-proplet-plugin-sdk"
-version = "0.1.0"
+version = "0.6.4"
 
 [[package]]
 name = "proplet-plugin-example"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "propeller-proplet-plugin-sdk",
  "wit-bindgen",

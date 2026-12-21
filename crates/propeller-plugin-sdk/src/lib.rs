@@ -199,7 +199,7 @@ pub mod __private {
     }
 
     pub unsafe fn read_bytes(ptr: u32, len: u32) -> Vec<u8> {
-        std::slice::from_raw_parts(ptr as *const u8, len as usize).to_vec()
+        unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) }.to_vec()
     }
 
     pub fn write_bytes(bytes: &[u8]) -> u64 {
