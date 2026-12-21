@@ -1145,10 +1145,6 @@ impl PropletService {
             .instrument(tracing::info_span!("wasm.execute"))
             .await;
 
-            if let Some(handle) = monitor_handle {
-                let _ = handle.await;
-            }
-
             // `start_app` returns as soon as a daemon workload has been
             // launched, not when it exits. Do not report that as a completed
             // task: keep the task registered and its monitoring active until
@@ -1179,6 +1175,11 @@ impl PropletService {
                 return;
             }
 
+            // The task may end before monitoring has attached to it. Cancel that
+            // instead of waiting, so the result is not held back.
+            if let Some(handle) = monitor_handle {
+                handle.abort();
+            }
             monitor.stop_monitoring(&task_id).await.ok();
 
             let (result_str, error) = match result {
@@ -2198,6 +2199,35 @@ mod tests {
         ));
         // Publishing fails once the event loop is dropped, so tests keep it.
         (service, eventloop)
+    }
+
+    // With the clock paused, time only advances while every task is waiting on a
+    // timer, so any fixed delay before the task finishes shows up in `elapsed`.
+    #[tokio::test(start_paused = true)]
+    async fn test_short_task_does_not_wait_for_monitoring() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let (svc, _eventloop) = make_test_service(PropletConfig::default()).await;
+        let started = Instant::now();
+        svc.handle_start_command(MqttMessage {
+            topic: "m/tenant/c/channel/control/manager/start".to_string(),
+            payload: serde_json::json!({
+                "id": "task",
+                "name": "run",
+                "state": 0,
+                "file": STANDARD.encode(V1),
+            })
+            .to_string()
+            .into_bytes(),
+            is_reconnect: false,
+        })
+        .await
+        .unwrap();
+
+        while !svc.running_tasks.lock().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(started.elapsed() < Duration::from_millis(50));
     }
 
     const V1: &[u8] = b"\0asm version one";
