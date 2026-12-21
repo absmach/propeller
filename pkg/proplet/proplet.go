@@ -146,4 +146,14 @@ type ChunkPayload struct {
 	ChunkIdx    int    `json:"chunk_idx"`
 	TotalChunks int    `json:"total_chunks"`
 	Data        []byte `json:"data"`
+	// Digest identifies the artifact version the chunk belongs to.
+	Digest string `json:"digest,omitempty"`
+}
+
+// ArtifactNotModified tells proplets that the digest they already hold is
+// still the current version of the artifact, so no chunks follow.
+type ArtifactNotModified struct {
+	AppName     string `json:"app_name"`
+	Digest      string `json:"digest"`
+	NotModified bool   `json:"not_modified"`
 }

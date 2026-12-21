@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	tag  = "latest"
-	size = 1024 * 1024
+	defaultTag = "latest"
+	size       = 1024 * 1024
 )
 
 type HTTPProxyConfig struct {
@@ -29,38 +29,46 @@ type HTTPProxyConfig struct {
 	RegistryURL  string
 }
 
-func (c *HTTPProxyConfig) FetchFromReg(ctx context.Context, containerPath string, chunkSize int) ([]proplet.ChunkPayload, error) {
+// FetchFromReg resolves containerPath and returns its artifact as chunks along
+// with the artifact digest. If the digest equals knownDigest the download is
+// skipped and no chunks are returned.
+func (c *HTTPProxyConfig) FetchFromReg(ctx context.Context, containerPath, knownDigest string, chunkSize int) ([]proplet.ChunkPayload, string, error) {
 	repo, err := remote.NewRepository(containerPath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create repository for %s: %w", containerPath, err)
+		return nil, "", fmt.Errorf("failed to create repository for %s: %w", containerPath, err)
 	}
 
 	c.setupAuthentication(repo)
 
 	manifest, err := c.fetchManifest(ctx, repo, containerPath)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	largestLayer, err := findLargestLayer(manifest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to find layer for %s: %w", containerPath, err)
+		return nil, "", fmt.Errorf("failed to find layer for %s: %w", containerPath, err)
+	}
+
+	artifactDigest := largestLayer.Digest.String()
+	if knownDigest != "" && knownDigest == artifactDigest {
+		return nil, artifactDigest, nil
 	}
 
 	log.Printf("Container size: %d bytes (%.2f MB)", largestLayer.Size, float64(largestLayer.Size)/size)
 
 	layerReader, err := repo.Fetch(ctx, largestLayer)
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch layer for %s: %w", containerPath, err)
+		return nil, "", fmt.Errorf("failed to fetch layer for %s: %w", containerPath, err)
 	}
 	defer layerReader.Close()
 
 	data, err := io.ReadAll(layerReader)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read layer for %s: %w", containerPath, err)
+		return nil, "", fmt.Errorf("failed to read layer for %s: %w", containerPath, err)
 	}
 
-	return createChunks(data, containerPath, chunkSize), nil
+	return createChunks(data, containerPath, artifactDigest, chunkSize), artifactDigest, nil
 }
 
 func (c *HTTPProxyConfig) setupAuthentication(repo *remote.Repository) {
@@ -88,7 +96,12 @@ func (c *HTTPProxyConfig) setupAuthentication(repo *remote.Repository) {
 }
 
 func (c *HTTPProxyConfig) fetchManifest(ctx context.Context, repo *remote.Repository, containerName string) (*ocispec.Manifest, error) {
-	descriptor, err := repo.Resolve(ctx, tag)
+	reference := repo.Reference.Reference
+	if reference == "" {
+		reference = defaultTag
+	}
+
+	descriptor, err := repo.Resolve(ctx, reference)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve manifest for %s: %w", containerName, err)
 	}
@@ -130,7 +143,7 @@ func findLargestLayer(manifest *ocispec.Manifest) (ocispec.Descriptor, error) {
 	return largestLayer, nil
 }
 
-func createChunks(data []byte, containerPath string, chunkSize int) []proplet.ChunkPayload {
+func createChunks(data []byte, containerPath, artifactDigest string, chunkSize int) []proplet.ChunkPayload {
 	dataSize := len(data)
 	totalChunks := (dataSize + chunkSize - 1) / chunkSize
 
@@ -147,6 +160,7 @@ func createChunks(data []byte, containerPath string, chunkSize int) []proplet.Ch
 			ChunkIdx:    i,
 			TotalChunks: totalChunks,
 			Data:        chunkData,
+			Digest:      artifactDigest,
 		})
 	}
 

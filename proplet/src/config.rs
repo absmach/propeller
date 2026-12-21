@@ -117,7 +117,7 @@ impl Default for PropletConfig {
             pull_concurrent_limit: 4,
             chunk_wait_timeout: 60,
             artifact_cache_enabled: true,
-            artifact_cache_max_bytes: 16 * 1024 * 1024,
+            artifact_cache_max_bytes: 32 * 1024 * 1024,
             artifact_cache_ttl: 300,
             hal_enabled: true,
             http_enabled: false,
@@ -595,7 +595,7 @@ mod tests {
         assert_eq!(config.liveliness_interval, 10);
         assert_eq!(config.chunk_wait_timeout, 60);
         assert!(config.artifact_cache_enabled);
-        assert_eq!(config.artifact_cache_max_bytes, 16 * 1024 * 1024);
+        assert_eq!(config.artifact_cache_max_bytes, 32 * 1024 * 1024);
         assert_eq!(config.artifact_cache_ttl, 300);
         assert!(config.tenant_id.is_empty());
         assert!(config.channel_id.is_empty());

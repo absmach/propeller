@@ -20,16 +20,23 @@ const (
 	maxConcurrentFetches = 50
 )
 
+// ContainerRequest asks for an artifact. Digest is the version the requester
+// already holds, or empty if it holds none.
+type ContainerRequest struct {
+	Name   string
+	Digest string
+}
+
 type ProxyService struct {
 	orasconfig    HTTPProxyConfig
 	pubsub        pkgmqtt.PubSub
 	tenantID      string
 	channelID     string
 	logger        *slog.Logger
-	containerChan chan string
+	containerChan chan ContainerRequest
 	dataChan      chan proplet.ChunkPayload
 	mu            sync.Mutex
-	fetching      map[string]bool
+	fetching      map[ContainerRequest]bool
 	activeFetches int
 }
 
@@ -40,13 +47,13 @@ func NewService(ctx context.Context, pubsub pkgmqtt.PubSub, tenantID, channelID 
 		tenantID:      tenantID,
 		channelID:     channelID,
 		logger:        logger,
-		containerChan: make(chan string, containerChanSize),
+		containerChan: make(chan ContainerRequest, containerChanSize),
 		dataChan:      make(chan proplet.ChunkPayload, chunkBuffer),
-		fetching:      make(map[string]bool),
+		fetching:      make(map[ContainerRequest]bool),
 	}, nil
 }
 
-func (s *ProxyService) ContainerChan() chan string {
+func (s *ProxyService) ContainerChan() chan ContainerRequest {
 	return s.containerChan
 }
 
@@ -55,63 +62,30 @@ func (s *ProxyService) StreamHTTP(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case containerName := <-s.containerChan:
+		case req := <-s.containerChan:
 			s.mu.Lock()
 			if s.activeFetches >= maxConcurrentFetches {
 				s.mu.Unlock()
 				s.logger.Error("maximum concurrent fetches reached, dropping container request",
-					slog.String("container", containerName),
+					slog.String("container", req.Name),
 					slog.Int("max_concurrent", maxConcurrentFetches))
 
 				continue
 			}
-			if s.fetching[containerName] {
+			// Requests holding different digests are distinct: one may only
+			// need a not-modified reply while the other needs the chunks.
+			if s.fetching[req] {
 				s.mu.Unlock()
 				s.logger.Debug("already fetching container, skipping duplicate request",
-					slog.String("container", containerName))
+					slog.String("container", req.Name))
 
 				continue
 			}
 			s.activeFetches++
-			s.fetching[containerName] = true
+			s.fetching[req] = true
 			s.mu.Unlock()
 
-			go func(name string) {
-				defer func() {
-					s.mu.Lock()
-					delete(s.fetching, name)
-					s.activeFetches--
-					s.mu.Unlock()
-				}()
-
-				s.logger.Info("fetching container from registry",
-					slog.String("container", name))
-
-				chunks, err := s.orasconfig.FetchFromReg(ctx, name, s.orasconfig.ChunkSize)
-				if err != nil {
-					s.logger.Error("failed to fetch container",
-						slog.String("container", name),
-						slog.Any("error", err))
-
-					return
-				}
-
-				s.logger.Info("successfully fetched container, sending chunks",
-					slog.String("container", name),
-					slog.Int("total_chunks", len(chunks)))
-
-				for _, chunk := range chunks {
-					select {
-					case s.dataChan <- chunk:
-						s.logger.Debug("sent container chunk to MQTT stream",
-							slog.String("container", name),
-							slog.Int("chunk", chunk.ChunkIdx),
-							slog.Int("total", chunk.TotalChunks))
-					case <-ctx.Done():
-						return
-					}
-				}
-			}(containerName)
+			go s.serveRequest(ctx, req)
 		}
 	}
 }
@@ -141,6 +115,67 @@ func (s *ProxyService) StreamMQTT(ctx context.Context) error {
 					slog.Int("total_chunks", chunk.TotalChunks))
 				delete(containerChunks, chunk.AppName)
 			}
+		}
+	}
+}
+
+func (s *ProxyService) serveRequest(ctx context.Context, req ContainerRequest) {
+	// Released before the final message is sent, so that a request arriving
+	// after requesters have seen it starts a new fetch instead of being dropped.
+	release := sync.OnceFunc(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(s.fetching, req)
+		s.activeFetches--
+	})
+	defer release()
+
+	s.logger.Info("fetching container from registry",
+		slog.String("container", req.Name))
+
+	chunks, digest, err := s.orasconfig.FetchFromReg(ctx, req.Name, req.Digest, s.orasconfig.ChunkSize)
+	if err != nil {
+		s.logger.Error("failed to fetch container",
+			slog.String("container", req.Name),
+			slog.Any("error", err))
+
+		return
+	}
+
+	if len(chunks) == 0 {
+		release()
+
+		msg := proplet.ArtifactNotModified{AppName: req.Name, Digest: digest, NotModified: true}
+		if err := s.pubsub.Publish(ctx, fmt.Sprintf(PubTopic, s.tenantID, s.channelID), msg); err != nil {
+			s.logger.Error("failed to publish not-modified reply",
+				slog.String("container", req.Name),
+				slog.Any("error", err))
+
+			return
+		}
+		s.logger.Info("container not modified, skipped download",
+			slog.String("container", req.Name),
+			slog.String("digest", digest))
+
+		return
+	}
+
+	s.logger.Info("successfully fetched container, sending chunks",
+		slog.String("container", req.Name),
+		slog.Int("total_chunks", len(chunks)))
+
+	for i, chunk := range chunks {
+		if i == len(chunks)-1 {
+			release()
+		}
+		select {
+		case s.dataChan <- chunk:
+			s.logger.Debug("sent container chunk to MQTT stream",
+				slog.String("container", req.Name),
+				slog.Int("chunk", chunk.ChunkIdx),
+				slog.Int("total", chunk.TotalChunks))
+		case <-ctx.Done():
+			return
 		}
 	}
 }

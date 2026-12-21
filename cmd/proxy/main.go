@@ -232,18 +232,20 @@ func serveHealth(ctx context.Context, cfg config, logger *slog.Logger) error {
 	return nil
 }
 
-func handle(logger *slog.Logger, containerChan chan<- string) func(topic string, msg map[string]any) error {
+func handle(logger *slog.Logger, containerChan chan<- proxy.ContainerRequest) func(topic string, msg map[string]any) error {
 	return func(topic string, msg map[string]any) error {
 		appName, ok := msg["app_name"].(string)
 		if !ok {
 			return errors.New("failed to unmarshal app_name")
 		}
+		// Optional: proplets without a cached copy do not send a digest.
+		digest, _ := msg["digest"].(string)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
 		select {
-		case containerChan <- appName:
+		case containerChan <- proxy.ContainerRequest{Name: appName, Digest: digest}:
 			logger.Info("Received container request", slog.String("app_name", appName))
 
 			return nil
