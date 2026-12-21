@@ -40,7 +40,8 @@ cargo build --release
 | `PROPLET_CHUNK_WAIT_TIMEOUT`       | Timeout waiting for artifact chunks (seconds)                                                                             | `60`                   |
 | `PROPLET_ARTIFACT_CACHE_ENABLED`   | Cache fetched Wasm artifacts in memory; each start first checks that the copy is current (registry digest or HTTP `ETag`) | `true`                 |
 | `PROPLET_ARTIFACT_CACHE_MAX_BYTES` | Maximum in-memory artifact cache size in bytes                                                                            | `33554432` (32 MiB)    |
-| `PROPLET_ARTIFACT_CACHE_TTL`       | Artifact cache entry lifetime in seconds (`0` = no expiry); expired entries are freed within a minute                     | `300`                  |
+| `PROPLET_ARTIFACT_CACHE_TTL`       | Seconds an unused artifact or compiled module stays cached (`0` = no expiry); expired entries are freed within a minute                     | `300`                  |
+| `PROPLET_MODULE_CACHE_MAX_BYTES` | Maximum size of compiled modules kept for reuse, in bytes (`0` = disabled). Applies to the in-process Wasmtime runtime | `33554432` (32 MiB) |
 
 ## Run without TEE
 

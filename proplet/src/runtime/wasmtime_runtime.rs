@@ -1,4 +1,5 @@
 use super::{Runtime, RuntimeContext, StartConfig};
+use crate::cache::LruCache;
 use crate::hal::PropletHal;
 use crate::hal_component;
 use anyhow::{Context, Result};
@@ -664,8 +665,30 @@ struct PrecompiledComponent {
     wasm_binary: Arc<Vec<u8>>,
 }
 
+/// Compiled code, cheap to clone: both variants are reference counted.
+#[derive(Clone)]
+enum CompiledWasm {
+    Module(Module),
+    Component(component::Component),
+}
+
+impl CompiledWasm {
+    fn size(&self) -> usize {
+        let image = match self {
+            Self::Module(module) => module.image_range(),
+            Self::Component(component) => component.image_range(),
+        };
+        image.end as usize - image.start as usize
+    }
+}
+
 pub struct WasmtimeRuntime {
     engine: Engine,
+    /// Compiled code keyed by the SHA-256 of the Wasm binary.
+    module_cache: Mutex<LruCache<CompiledWasm>>,
+    /// Compilations in progress, so that parallel starts of the same binary
+    /// compile it once.
+    compiling: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     tasks: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     task_cancels: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
     proxy_ports: Arc<Mutex<HashMap<u16, String>>>,
@@ -713,6 +736,8 @@ impl WasmtimeRuntime {
 
         Ok(Self {
             engine,
+            module_cache: Mutex::new(LruCache::new("compiled module", 0, Duration::ZERO)),
+            compiling: Mutex::new(HashMap::new()),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             task_cancels: Arc::new(Mutex::new(HashMap::new())),
             proxy_ports: Arc::new(Mutex::new(HashMap::new())),
@@ -725,6 +750,77 @@ impl WasmtimeRuntime {
             proxy_port,
             http_tls_config,
         })
+    }
+
+    /// Reuses compiled code across tasks that run the same binary.
+    pub fn with_module_cache(mut self, max_bytes: usize, ttl: Duration) -> Self {
+        self.module_cache = Mutex::new(LruCache::new("compiled module", max_bytes, ttl));
+        self
+    }
+
+    async fn compile_module(&self, binary: &[u8]) -> wasmtime::Result<Module> {
+        let compile = || Module::from_binary(&self.engine, binary).map(CompiledWasm::Module);
+        match self.compile_cached(binary, compile).await? {
+            CompiledWasm::Module(module) => Ok(module),
+            CompiledWasm::Component(_) => Err(format_err!("expected a module, got a component")),
+        }
+    }
+
+    async fn compile_component(&self, binary: &[u8]) -> wasmtime::Result<component::Component> {
+        let compile =
+            || component::Component::from_binary(&self.engine, binary).map(CompiledWasm::Component);
+        match self.compile_cached(binary, compile).await? {
+            CompiledWasm::Component(component) => Ok(component),
+            CompiledWasm::Module(_) => Err(format_err!("expected a component, got a module")),
+        }
+    }
+
+    async fn compile_cached(
+        &self,
+        binary: &[u8],
+        compile: impl FnOnce() -> wasmtime::Result<CompiledWasm> + Send,
+    ) -> wasmtime::Result<CompiledWasm> {
+        if !self.module_cache.lock().await.is_enabled() {
+            return compile();
+        }
+
+        // Hashed here rather than taken from the registry, so that the key
+        // always matches the code that runs.
+        let digest = hex::encode(ring::digest::digest(&ring::digest::SHA256, binary));
+
+        let lock = self
+            .compiling
+            .lock()
+            .await
+            .entry(digest.clone())
+            .or_default()
+            .clone();
+        let guard = lock.lock().await;
+
+        let cached = self.module_cache.lock().await.get(&digest);
+        let result = if let Some(compiled) = cached {
+            info!("Using cached compiled module {}", digest);
+            Ok(compiled)
+        } else {
+            let result = compile();
+            if let Ok(compiled) = &result {
+                self.module_cache.lock().await.put(
+                    digest.clone(),
+                    compiled.clone(),
+                    compiled.size(),
+                );
+            }
+            result
+        };
+
+        drop(guard);
+        let mut compiling = self.compiling.lock().await;
+        // Only the map and this call hold the lock: nobody else is waiting.
+        if Arc::strong_count(&lock) == 2 {
+            compiling.remove(&digest);
+        }
+
+        result
     }
 }
 
@@ -877,6 +973,10 @@ impl Runtime for WasmtimeRuntime {
         Ok(Some(std::process::id()))
     }
 
+    async fn remove_expired_modules(&self) {
+        self.module_cache.lock().await.remove_expired();
+    }
+
     async fn precompile(&self, mut config: StartConfig) -> Result<()> {
         if !is_wasm_component(&config.wasm_binary) {
             return Err(anyhow::anyhow!(
@@ -887,7 +987,9 @@ impl Runtime for WasmtimeRuntime {
 
         info!("Precompiling latent component for task: {}", config.id);
 
-        let component = component::Component::from_binary(&self.engine, &config.wasm_binary)
+        let component = self
+            .compile_component(&config.wasm_binary)
+            .await
             .map_err(|e| anyhow::anyhow!("Failed to precompile WASM component: {e}"))?;
 
         // A latent task is invoked repeatedly without going through configure_wasi
@@ -985,7 +1087,7 @@ impl Runtime for WasmtimeRuntime {
 impl WasmtimeRuntime {
     async fn start_app_core(&self, config: StartConfig) -> Result<Vec<u8>> {
         info!("Compiling WASM core module for task: {}", config.id);
-        let module = match Module::from_binary(&self.engine, &config.wasm_binary) {
+        let module = match self.compile_module(&config.wasm_binary).await {
             Ok(module) => module,
             Err(e) => {
                 return Err(anyhow::anyhow!(
@@ -1048,7 +1150,7 @@ impl WasmtimeRuntime {
             config.id
         );
 
-        let component = match component::Component::from_binary(&self.engine, &config.wasm_binary) {
+        let component = match self.compile_component(&config.wasm_binary).await {
             Ok(component) => component,
             Err(e) => {
                 return Err(anyhow::anyhow!(
@@ -1218,7 +1320,7 @@ impl WasmtimeRuntime {
             config.function_name, config.id
         );
 
-        let component = match component::Component::from_binary(&self.engine, &config.wasm_binary) {
+        let component = match self.compile_component(&config.wasm_binary).await {
             Ok(c) => c,
             Err(e) => {
                 return Err(anyhow::anyhow!(
@@ -1457,7 +1559,9 @@ impl WasmtimeRuntime {
             config.id
         );
 
-        let component = component::Component::from_binary(&self.engine, &config.wasm_binary)
+        let component = self
+            .compile_component(&config.wasm_binary)
+            .await
             .map_err(|e| anyhow::anyhow!("Failed to compile WASM proxy component: {e}"))?;
 
         let mut linker: component::Linker<StoreData> = component::Linker::new(&self.engine);
@@ -2243,6 +2347,61 @@ mod tests {
             mode: None,
             hal_storage_path: None,
             wasi_security: None,
+        }
+    }
+
+    /// A core module whose `run` export returns the given value.
+    fn core_module(value: u8) -> Vec<u8> {
+        let mut wasm = b"\0asm\x01\0\0\0\x01\x05\x01\x60\0\x01\x7f\x03\x02\x01\0".to_vec();
+        wasm.extend_from_slice(b"\x07\x07\x01\x03run\0\0\x0a\x06\x01\x04\0\x41");
+        wasm.extend_from_slice(&[value, 0x0b]);
+        wasm
+    }
+
+    #[tokio::test]
+    async fn test_module_cache_reuses_code_for_the_same_binary() {
+        let new_runtime = || {
+            WasmtimeRuntime::new_with_options(false, false, false, Vec::new(), 8222, None, false)
+                .unwrap()
+        };
+        let same_code = |a: &Module, b: &Module| a.image_range() == b.image_range();
+        let runtime = new_runtime().with_module_cache(1024 * 1024, Duration::from_secs(60));
+
+        // Parallel starts share one compilation.
+        let (one, two) = (core_module(1), core_module(2));
+        let (first, second) =
+            tokio::join!(runtime.compile_module(&one), runtime.compile_module(&one));
+        let first = first.unwrap();
+        assert!(same_code(&first, &second.unwrap()));
+
+        let other = runtime.compile_module(&two).await.unwrap();
+        assert!(!same_code(&first, &other));
+
+        assert!(runtime.compile_module(b"not wasm").await.is_err());
+        assert!(runtime.compile_component(&one).await.is_err());
+        assert!(runtime.compiling.lock().await.is_empty());
+
+        // Without a cache every start compiles.
+        let runtime = new_runtime();
+        let first = runtime.compile_module(&one).await.unwrap();
+        let second = runtime.compile_module(&one).await.unwrap();
+        assert!(!same_code(&first, &second));
+    }
+
+    #[tokio::test]
+    async fn test_cached_module_runs_with_fresh_state() {
+        let runtime =
+            WasmtimeRuntime::new_with_options(false, false, false, Vec::new(), 8222, None, false)
+                .unwrap()
+                .with_module_cache(1024 * 1024, Duration::from_secs(60));
+        for value in [1, 1, 2] {
+            let mut config = latent_config("task", "run", core_module(value));
+            config.id = uuid::Uuid::new_v4().to_string();
+            let ctx = RuntimeContext {
+                proplet_id: "proplet".to_string(),
+            };
+            let output = runtime.start_app(ctx, config).await.unwrap();
+            assert_eq!(output, value.to_string().into_bytes());
         }
     }
 

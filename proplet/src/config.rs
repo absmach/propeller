@@ -67,6 +67,7 @@ pub struct PropletConfig {
     pub artifact_cache_enabled: bool,
     pub artifact_cache_max_bytes: usize,
     pub artifact_cache_ttl: u64,
+    pub module_cache_max_bytes: usize,
     pub hal_enabled: bool,
     pub http_enabled: bool,
     pub usb_enabled: bool,
@@ -119,6 +120,7 @@ impl Default for PropletConfig {
             artifact_cache_enabled: true,
             artifact_cache_max_bytes: 32 * 1024 * 1024,
             artifact_cache_ttl: 300,
+            module_cache_max_bytes: 32 * 1024 * 1024,
             hal_enabled: true,
             http_enabled: false,
             usb_enabled: false,
@@ -428,6 +430,12 @@ impl PropletConfig {
                 config.artifact_cache_ttl = ttl;
             }
 
+            if let Ok(val) = env::var("PROPLET_MODULE_CACHE_MAX_BYTES")
+                && let Ok(max_bytes) = val.parse()
+            {
+                config.module_cache_max_bytes = max_bytes;
+            }
+
             if let Ok(val) = env::var("PROPLET_HAL_ENABLED") {
                 config.hal_enabled = is_truthy(&val);
             }
@@ -597,6 +605,7 @@ mod tests {
         assert!(config.artifact_cache_enabled);
         assert_eq!(config.artifact_cache_max_bytes, 32 * 1024 * 1024);
         assert_eq!(config.artifact_cache_ttl, 300);
+        assert_eq!(config.module_cache_max_bytes, 32 * 1024 * 1024);
         assert!(config.tenant_id.is_empty());
         assert!(config.channel_id.is_empty());
         assert!(config.entity_id.is_empty());
@@ -792,16 +801,19 @@ mod tests {
         set_env_var("PROPLET_ARTIFACT_CACHE_ENABLED", "false");
         set_env_var("PROPLET_ARTIFACT_CACHE_MAX_BYTES", "1048576");
         set_env_var("PROPLET_ARTIFACT_CACHE_TTL", "30");
+        set_env_var("PROPLET_MODULE_CACHE_MAX_BYTES", "0");
         let config = PropletConfig::from_env();
         remove_env_var("PROPLET_CHUNK_WAIT_TIMEOUT");
         remove_env_var("PROPLET_ARTIFACT_CACHE_ENABLED");
         remove_env_var("PROPLET_ARTIFACT_CACHE_MAX_BYTES");
         remove_env_var("PROPLET_ARTIFACT_CACHE_TTL");
+        remove_env_var("PROPLET_MODULE_CACHE_MAX_BYTES");
 
         assert_eq!(config.chunk_wait_timeout(), Duration::from_secs(5));
         assert!(!config.artifact_cache_enabled);
         assert_eq!(config.artifact_cache_max_bytes, 1_048_576);
         assert_eq!(config.artifact_cache_ttl(), Duration::from_secs(30));
+        assert_eq!(config.module_cache_max_bytes, 0);
     }
 
     #[test]
@@ -843,6 +855,7 @@ mod tests {
             "PROPLET_ARTIFACT_CACHE_ENABLED",
             "PROPLET_ARTIFACT_CACHE_MAX_BYTES",
             "PROPLET_ARTIFACT_CACHE_TTL",
+            "PROPLET_MODULE_CACHE_MAX_BYTES",
         ];
 
         for var in &vars_to_clear {

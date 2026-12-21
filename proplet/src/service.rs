@@ -1,3 +1,4 @@
+use crate::cache::LruCache;
 use crate::config::PropletConfig;
 use crate::metrics::MetricsCollector;
 use crate::monitoring::{ProcessMonitor, system::SystemMonitor};
@@ -11,7 +12,7 @@ use anyhow::{Context, Result};
 use dlopen2::wrapper::Container;
 use elastic_wasi_security::{WasiSecurity, WasiSecurityProvider, WasmWorkloadMetadata};
 use reqwest::Client as HttpClient;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use sysinfo::System;
@@ -68,109 +69,13 @@ struct ArtifactVersion {
     data: Arc<Vec<u8>>,
 }
 
-#[derive(Debug)]
-struct CachedArtifact {
-    artifact: ArtifactVersion,
-    inserted_at: Instant,
-}
-
-#[derive(Debug)]
-struct ArtifactCache {
-    enabled: bool,
-    max_bytes: usize,
-    ttl: Duration,
-    entries: HashMap<String, CachedArtifact>,
-    order: VecDeque<String>,
-    total_bytes: usize,
-}
-
-impl ArtifactCache {
-    fn new(enabled: bool, max_bytes: usize, ttl: Duration) -> Self {
-        Self {
-            enabled: enabled && max_bytes > 0,
-            max_bytes,
-            ttl,
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            total_bytes: 0,
-        }
-    }
-
-    fn remove(&mut self, key: &str) {
-        if let Some(entry) = self.entries.remove(key) {
-            self.total_bytes = self.total_bytes.saturating_sub(entry.artifact.data.len());
-            self.order.retain(|existing| existing != key);
-        }
-    }
-
-    fn touch(&mut self, key: &str) {
-        if let Some(position) = self.order.iter().position(|existing| existing == key)
-            && let Some(existing) = self.order.remove(position)
-        {
-            self.order.push_back(existing);
-        }
-    }
-
-    fn is_expired(&self, entry: &CachedArtifact) -> bool {
-        !self.ttl.is_zero() && entry.inserted_at.elapsed() > self.ttl
-    }
-
-    fn get(&mut self, key: &str) -> Option<ArtifactVersion> {
-        let entry = self.entries.get(key)?;
-        if self.is_expired(entry) {
-            self.remove(key);
-            return None;
-        }
-        let artifact = entry.artifact.clone();
-        self.touch(key);
-        Some(artifact)
-    }
-
-    /// Frees expired entries, which would otherwise stay in memory until their
-    /// key is requested again.
-    fn remove_expired(&mut self) {
-        let expired: Vec<String> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| self.is_expired(entry))
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in expired {
-            self.remove(&key);
-        }
-    }
-
-    fn put(&mut self, key: String, artifact: ArtifactVersion) {
-        if !self.enabled {
-            return;
-        }
-        self.remove(&key);
-        let size = artifact.data.len();
-        if size > self.max_bytes {
-            info!(
-                "Not caching artifact '{}': {} bytes exceeds the {} byte cache limit",
-                key, size, self.max_bytes
-            );
-            return;
-        }
-        self.total_bytes += size;
-        self.entries.insert(
-            key.clone(),
-            CachedArtifact {
-                artifact,
-                inserted_at: Instant::now(),
-            },
-        );
-        self.order.push_back(key);
-        while self.total_bytes > self.max_bytes {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(entry) = self.entries.remove(&oldest) {
-                self.total_bytes = self.total_bytes.saturating_sub(entry.artifact.data.len());
-            }
-        }
-    }
+fn new_artifact_cache(config: &PropletConfig) -> LruCache<ArtifactVersion> {
+    let max_bytes = if config.artifact_cache_enabled {
+        config.artifact_cache_max_bytes
+    } else {
+        0
+    };
+    LruCache::new("artifact", max_bytes, config.artifact_cache_ttl())
 }
 
 /// Address of the interface used for outbound traffic, if there is a route.
@@ -244,7 +149,7 @@ pub struct PropletService {
     /// can only satisfy one of them.
     fetch_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     chunk_ready_tx: watch::Sender<u64>,
-    artifact_cache: Arc<Mutex<ArtifactCache>>,
+    artifact_cache: Arc<Mutex<LruCache<ArtifactVersion>>>,
     discovery_metadata: PropletMetadata,
     running_tasks: Arc<Mutex<HashMap<String, TaskState>>>,
     monitor: Arc<SystemMonitor>,
@@ -274,11 +179,7 @@ impl PropletService {
         );
         let discovery_metadata = build_discovery_metadata(&config);
         let (chunk_ready_tx, _) = watch::channel(0u64);
-        let artifact_cache = Arc::new(Mutex::new(ArtifactCache::new(
-            config.artifact_cache_enabled,
-            config.artifact_cache_max_bytes,
-            config.artifact_cache_ttl(),
-        )));
+        let artifact_cache = Arc::new(Mutex::new(new_artifact_cache(&config)));
 
         let service = Self {
             config,
@@ -322,11 +223,7 @@ impl PropletService {
         );
         let discovery_metadata = build_discovery_metadata(&config);
         let (chunk_ready_tx, _) = watch::channel(0u64);
-        let artifact_cache = Arc::new(Mutex::new(ArtifactCache::new(
-            config.artifact_cache_enabled,
-            config.artifact_cache_max_bytes,
-            config.artifact_cache_ttl(),
-        )));
+        let artifact_cache = Arc::new(Mutex::new(new_artifact_cache(&config)));
 
         let service = Self {
             config,
@@ -363,6 +260,7 @@ impl PropletService {
         let not_modified = self.not_modified.clone();
         let fetch_locks = self.fetch_locks.clone();
         let artifact_cache = self.artifact_cache.clone();
+        let runtime = self.runtime.clone();
         // Never expire chunks a task may still be waiting for.
         let ttl = Duration::from_secs(300).max(
             self.config
@@ -376,6 +274,7 @@ impl PropletService {
                 interval.tick().await;
 
                 artifact_cache.lock().await.remove_expired();
+                runtime.remove_expired_modules().await;
                 not_modified
                     .lock()
                     .await
@@ -1665,6 +1564,7 @@ impl PropletService {
                     version,
                     data: data.clone(),
                 },
+                data.len(),
             );
         }
     }
@@ -2244,60 +2144,6 @@ mod tests {
         let result = fetch_wasm_from_http(&make_client(), &server.uri(), None).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("size limit"));
-    }
-
-    fn artifact(version: &str, data: &[u8]) -> ArtifactVersion {
-        ArtifactVersion {
-            version: version.to_string(),
-            data: Arc::new(data.to_vec()),
-        }
-    }
-
-    #[test]
-    fn test_artifact_cache_lru_and_size_limit() {
-        let mut cache = ArtifactCache::new(true, 8, Duration::from_secs(60));
-        let (a, b, c) = (
-            artifact("1", &[1; 4]),
-            artifact("1", &[2; 4]),
-            artifact("1", &[3; 4]),
-        );
-        cache.put("a".to_string(), a.clone());
-        cache.put("b".to_string(), b);
-        assert_eq!(cache.get("a"), Some(a.clone()));
-        assert_eq!(cache.total_bytes, 8);
-
-        // "a" was just used, so "b" is the least recently used entry and is evicted.
-        cache.put("c".to_string(), c.clone());
-        assert_eq!(cache.get("b"), None);
-        assert_eq!(cache.get("a"), Some(a));
-        assert_eq!(cache.get("c"), Some(c));
-        assert_eq!(cache.total_bytes, 8);
-
-        // Entries larger than the configured budget are not cached.
-        cache.put("too-big".to_string(), artifact("1", &[0; 9]));
-        assert_eq!(cache.get("too-big"), None);
-        assert_eq!(cache.total_bytes, 8);
-    }
-
-    #[tokio::test]
-    async fn test_artifact_cache_frees_expired_entries_without_access() {
-        let mut cache = ArtifactCache::new(true, 1024, Duration::from_millis(10));
-        cache.put("a".to_string(), artifact("1", &[1, 2, 3]));
-        cache.remove_expired();
-        assert_eq!(cache.total_bytes, 3);
-
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        cache.remove_expired();
-        assert_eq!(cache.total_bytes, 0);
-        assert!(cache.entries.is_empty() && cache.order.is_empty());
-    }
-
-    #[test]
-    fn test_artifact_cache_disabled() {
-        let mut cache = ArtifactCache::new(false, 1024, Duration::from_secs(60));
-        cache.put("a".to_string(), artifact("1", &[1, 2, 3]));
-        assert_eq!(cache.get("a"), None);
-        assert_eq!(cache.total_bytes, 0);
     }
 
     struct TestRuntime;
