@@ -1,3 +1,4 @@
+use crate::cache::LruCache;
 use crate::config::PropletConfig;
 use crate::metrics::MetricsCollector;
 use crate::monitoring::{ProcessMonitor, system::SystemMonitor};
@@ -13,13 +14,18 @@ use elastic_wasi_security::{WasiSecurity, WasiSecurityProvider, WasmWorkloadMeta
 use reqwest::Client as HttpClient;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use sysinfo::System;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::Instant;
 use tracing::{Instrument, debug, error, info, warn};
 
 const WASM_FETCH_MAX_BYTES: usize = 100 * 1024 * 1024; // 100MB
+const WASM_MAGIC: &[u8] = b"\0asm";
+
+/// App name and artifact digest. Keeping versions apart stops chunks of an old
+/// and a new build from being mixed. Older proxies do not send a digest.
+type AssemblyKey = (String, Option<String>);
 
 #[derive(Debug)]
 struct ChunkAssemblyState {
@@ -54,13 +60,97 @@ impl ChunkAssemblyState {
     }
 }
 
+/// A cached artifact and the version it was served under: the layer digest for
+/// registry images, the `ETag` for HTTP URLs. URLs and tags are mutable, so the
+/// version must be checked against the source before the data is reused.
+#[derive(Debug, Clone, PartialEq)]
+struct ArtifactVersion {
+    version: String,
+    data: Arc<Vec<u8>>,
+}
+
+fn new_artifact_cache(config: &PropletConfig) -> LruCache<ArtifactVersion> {
+    let max_bytes = if config.artifact_cache_enabled {
+        config.artifact_cache_max_bytes
+    } else {
+        0
+    };
+    LruCache::new("artifact", max_bytes, config.artifact_cache_ttl())
+}
+
+/// Address of the interface used for outbound traffic, if there is a route.
+fn local_ip() -> Option<String> {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            s.connect("8.8.8.8:80")?;
+            s.local_addr()
+        })
+        .ok()
+        .map(|addr| addr.ip().to_string())
+}
+
+/// Collects the metadata that cannot change while the proplet runs. The IP can,
+/// so it is filled in on every announcement.
+fn build_discovery_metadata(config: &PropletConfig) -> PropletMetadata {
+    let (environment, os, hostname, cpu_arch, total_memory_bytes) = if config.collect_system_info {
+        let environment = if std::path::Path::new("/.dockerenv").exists() {
+            "docker".to_string()
+        } else {
+            "binary".to_string()
+        };
+
+        let mut sys = System::new().expect("failed to initialize system information");
+        sys.refresh_memory();
+        let hostname = System::host_name().ok();
+        let total_memory_bytes = sys.total_memory();
+
+        (
+            environment,
+            std::env::consts::OS.to_string(),
+            hostname,
+            std::env::consts::ARCH.to_string(),
+            total_memory_bytes,
+        )
+    } else {
+        (String::new(), String::new(), None, String::new(), 0)
+    };
+
+    let proplet_version = env!("CARGO_PKG_VERSION").to_string();
+    let wasm_runtime = match &config.external_wasm_runtime {
+        Some(rt) => rt.clone(),
+        None => "wasmtime-internal".to_string(),
+    };
+
+    PropletMetadata {
+        description: config.description.clone(),
+        tags: config.tags.clone(),
+        location: config.location.clone(),
+        ip: None,
+        environment,
+        os,
+        hostname,
+        cpu_arch,
+        total_memory_bytes,
+        proplet_version,
+        wasm_runtime,
+    }
+}
+
 pub struct PropletService {
     config: PropletConfig,
     proplet: Arc<Mutex<Proplet>>,
     pubsub: PubSub,
     runtime: Arc<dyn Runtime>,
     tee_runtime: Option<Arc<dyn Runtime>>,
-    chunk_assembly: Arc<Mutex<HashMap<String, ChunkAssemblyState>>>,
+    chunk_assembly: Arc<Mutex<HashMap<AssemblyKey, ChunkAssemblyState>>>,
+    /// Latest "not modified" reply per app: the digest and when it arrived.
+    not_modified: Arc<Mutex<HashMap<String, (String, Instant)>>>,
+    /// Serialises registry fetches of the same app, since one set of chunks
+    /// can only satisfy one of them.
+    fetch_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    chunk_ready_tx: watch::Sender<u64>,
+    artifact_cache: Arc<Mutex<LruCache<ArtifactVersion>>>,
+    discovery_metadata: PropletMetadata,
     running_tasks: Arc<Mutex<HashMap<String, TaskState>>>,
     monitor: Arc<SystemMonitor>,
     metrics_collector: Arc<Mutex<MetricsCollector>>,
@@ -87,6 +177,9 @@ impl PropletService {
             config.http_tls_ca_cert.as_deref(),
             config.http_tls_insecure_skip_verify,
         );
+        let discovery_metadata = build_discovery_metadata(&config);
+        let (chunk_ready_tx, _) = watch::channel(0u64);
+        let artifact_cache = Arc::new(Mutex::new(new_artifact_cache(&config)));
 
         let service = Self {
             config,
@@ -95,6 +188,11 @@ impl PropletService {
             runtime,
             tee_runtime: None,
             chunk_assembly: Arc::new(Mutex::new(HashMap::new())),
+            not_modified: Arc::new(Mutex::new(HashMap::new())),
+            fetch_locks: Arc::new(Mutex::new(HashMap::new())),
+            chunk_ready_tx,
+            artifact_cache,
+            discovery_metadata,
             running_tasks: Arc::new(Mutex::new(HashMap::new())),
             monitor,
             metrics_collector,
@@ -123,6 +221,9 @@ impl PropletService {
             config.http_tls_ca_cert.as_deref(),
             config.http_tls_insecure_skip_verify,
         );
+        let discovery_metadata = build_discovery_metadata(&config);
+        let (chunk_ready_tx, _) = watch::channel(0u64);
+        let artifact_cache = Arc::new(Mutex::new(new_artifact_cache(&config)));
 
         let service = Self {
             config,
@@ -131,6 +232,11 @@ impl PropletService {
             runtime,
             tee_runtime: Some(tee_runtime),
             chunk_assembly: Arc::new(Mutex::new(HashMap::new())),
+            not_modified: Arc::new(Mutex::new(HashMap::new())),
+            fetch_locks: Arc::new(Mutex::new(HashMap::new())),
+            chunk_ready_tx,
+            artifact_cache,
+            discovery_metadata,
             running_tasks: Arc::new(Mutex::new(HashMap::new())),
             monitor,
             metrics_collector,
@@ -151,25 +257,45 @@ impl PropletService {
 
     fn start_chunk_expiry_task(&self) {
         let chunk_assembly = self.chunk_assembly.clone();
-        let ttl = tokio::time::Duration::from_secs(300); // 5 minutes TTL
+        let not_modified = self.not_modified.clone();
+        let fetch_locks = self.fetch_locks.clone();
+        let artifact_cache = self.artifact_cache.clone();
+        let runtime = self.runtime.clone();
+        // Never expire chunks a task may still be waiting for.
+        let ttl = Duration::from_secs(300).max(
+            self.config
+                .chunk_wait_timeout()
+                .saturating_add(Duration::from_secs(60)),
+        );
 
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
             loop {
                 interval.tick().await;
 
+                artifact_cache.lock().await.remove_expired();
+                runtime.remove_expired_modules().await;
+                not_modified
+                    .lock()
+                    .await
+                    .retain(|_, (_, received_at)| received_at.elapsed() <= ttl);
+                fetch_locks
+                    .lock()
+                    .await
+                    .retain(|_, lock| Arc::strong_count(lock) > 1);
+
                 let mut assembly = chunk_assembly.lock().await;
-                let expired: Vec<String> = assembly
+                let expired: Vec<AssemblyKey> = assembly
                     .iter()
                     .filter(|(_, state)| state.is_expired(ttl))
-                    .map(|(name, _)| name.clone())
+                    .map(|(key, _)| key.clone())
                     .collect();
 
-                for app_name in expired {
-                    if let Some(state) = assembly.remove(&app_name) {
+                for key in expired {
+                    if let Some(state) = assembly.remove(&key) {
                         warn!(
-                            "Expired incomplete chunk assembly for '{}': received {}/{} chunks",
-                            app_name,
+                            "Expired unused chunk assembly for '{}': received {}/{} chunks",
+                            key.0,
                             state.chunks.len(),
                             state.total_chunks
                         );
@@ -246,45 +372,10 @@ impl PropletService {
     }
 
     async fn publish_discovery(&self) -> Result<()> {
-        let (ip, environment, os, hostname, cpu_arch, total_memory_bytes) =
-            if self.config.collect_system_info {
-                let ip = std::net::UdpSocket::bind("0.0.0.0:0")
-                    .and_then(|s| {
-                        s.connect("8.8.8.8:80")?;
-                        s.local_addr()
-                    })
-                    .ok()
-                    .map(|addr| addr.ip().to_string());
-
-                let environment = if std::path::Path::new("/.dockerenv").exists() {
-                    "docker".to_string()
-                } else {
-                    "binary".to_string()
-                };
-
-                let mut sys = System::new_all().expect("failed to initialize system information");
-                sys.refresh_all();
-                let hostname = System::host_name().ok();
-                let total_memory_bytes = sys.total_memory();
-
-                (
-                    ip,
-                    environment,
-                    std::env::consts::OS.to_string(),
-                    hostname,
-                    std::env::consts::ARCH.to_string(),
-                    total_memory_bytes,
-                )
-            } else {
-                (None, String::new(), String::new(), None, String::new(), 0)
-            };
-
-        let proplet_version = env!("CARGO_PKG_VERSION").to_string();
-
-        let wasm_runtime = match &self.config.external_wasm_runtime {
-            Some(rt) => rt.clone(),
-            None => "wasmtime-internal".to_string(),
-        };
+        let mut metadata = self.discovery_metadata.clone();
+        if self.config.collect_system_info {
+            metadata.ip = local_ip();
+        }
 
         let discovery = DiscoveryMessage {
             proplet_id: self.config.entity_id.clone(),
@@ -293,19 +384,7 @@ impl PropletService {
                 .k8s_namespace
                 .clone()
                 .unwrap_or_else(|| "default".to_string()),
-            metadata: PropletMetadata {
-                description: self.config.description.clone(),
-                tags: self.config.tags.clone(),
-                location: self.config.location.clone(),
-                ip,
-                environment,
-                os,
-                hostname,
-                cpu_arch,
-                total_memory_bytes,
-                proplet_version,
-                wasm_runtime,
-            },
+            metadata,
         };
 
         let topic = build_topic(
@@ -717,45 +796,19 @@ impl PropletService {
             if req.encrypted {
                 info!("Encrypted workload with image_url: {}", req.image_url);
                 Vec::new()
-            } else if req.image_url.starts_with("http://") || req.image_url.starts_with("https://")
-            {
-                match self.fetch_wasm_from_http(&req.image_url).await {
-                    Ok(binary) => {
-                        self.metrics.wasm_fetch_bytes.inc_by(binary.len() as u64);
-                        binary
-                    }
+            } else {
+                let fetched = if req.image_url.starts_with("http://")
+                    || req.image_url.starts_with("https://")
+                {
+                    self.fetch_from_http(&req.image_url).await
+                } else {
+                    self.fetch_from_registry(&req.image_url).await
+                };
+
+                match fetched {
+                    Ok(binary) => binary,
                     Err(e) => {
                         error!("Failed to fetch wasm for task {}: {}", req.id, e);
-                        self.running_tasks.lock().await.remove(&req.id);
-                        self.metrics.tasks_failed.inc();
-                        self.metrics.tasks_running.dec();
-                        self.publish_result(&req.id, Vec::new(), Some(e.to_string()))
-                            .await?;
-                        return Err(e);
-                    }
-                }
-            } else {
-                info!("Requesting binary from registry: {}", req.image_url);
-                if let Err(e) = self.request_binary_from_registry(&req.image_url).await {
-                    error!(
-                        "Failed to request binary from registry for task {}: {}",
-                        req.id, e
-                    );
-                    self.running_tasks.lock().await.remove(&req.id);
-                    self.metrics.tasks_failed.inc();
-                    self.metrics.tasks_running.dec();
-                    self.publish_result(&req.id, Vec::new(), Some(e.to_string()))
-                        .await?;
-                    return Err(e);
-                }
-
-                match self.wait_for_binary(&req.image_url).await {
-                    Ok(binary) => {
-                        self.metrics.wasm_fetch_bytes.inc_by(binary.len() as u64);
-                        binary
-                    }
-                    Err(e) => {
-                        error!("Failed to get binary for task {}: {}", req.id, e);
                         self.running_tasks.lock().await.remove(&req.id);
                         self.metrics.tasks_failed.inc();
                         self.metrics.tasks_running.dec();
@@ -1092,10 +1145,6 @@ impl PropletService {
             .instrument(tracing::info_span!("wasm.execute"))
             .await;
 
-            if let Some(handle) = monitor_handle {
-                let _ = handle.await;
-            }
-
             // `start_app` returns as soon as a daemon workload has been
             // launched, not when it exits. Do not report that as a completed
             // task: keep the task registered and its monitoring active until
@@ -1126,6 +1175,11 @@ impl PropletService {
                 return;
             }
 
+            // The task may end before monitoring has attached to it. Cancel that
+            // instead of waiting, so the result is not held back.
+            if let Some(handle) = monitor_handle {
+                handle.abort();
+            }
             monitor.stop_monitoring(&task_id).await.ok();
 
             let (result_str, error) = match result {
@@ -1393,7 +1447,22 @@ impl PropletService {
     }
 
     async fn handle_chunk(&self, msg: MqttMessage) -> Result<()> {
-        let chunk: Chunk = msg.decode()?;
+        let chunk: Chunk = match msg.decode() {
+            Ok(chunk) => chunk,
+            Err(e) => {
+                let Ok(reply) = msg.decode::<ArtifactNotModified>() else {
+                    return Err(e);
+                };
+                if reply.not_modified {
+                    self.not_modified
+                        .lock()
+                        .await
+                        .insert(reply.app_name, (reply.digest, Instant::now()));
+                    self.notify_chunk_waiters();
+                }
+                return Ok(());
+            }
+        };
 
         debug!(
             "Received chunk {}/{} for app '{}'",
@@ -1405,7 +1474,7 @@ impl PropletService {
         let mut assembly = self.chunk_assembly.lock().await;
 
         let state = assembly
-            .entry(chunk.app_name.clone())
+            .entry((chunk.app_name.clone(), chunk.digest))
             .or_insert_with(|| ChunkAssemblyState::new(chunk.total_chunks));
 
         if state.total_chunks != chunk.total_chunks {
@@ -1435,10 +1504,28 @@ impl PropletService {
             );
         }
 
+        let complete = state.is_complete();
+        drop(assembly);
+        if complete {
+            self.notify_chunk_waiters();
+        }
+
         Ok(())
     }
 
-    async fn request_binary_from_registry(&self, app_name: &str) -> Result<()> {
+    fn notify_chunk_waiters(&self) {
+        self.chunk_ready_tx.send_modify(|version| {
+            *version = version.wrapping_add(1);
+        });
+    }
+
+    /// Requests an artifact, naming the version already held (if any) so the
+    /// proxy can answer "not modified" instead of sending it again.
+    async fn request_binary_from_registry(
+        &self,
+        app_name: &str,
+        digest: Option<String>,
+    ) -> Result<()> {
         let topic = build_topic(
             &self.config.tenant_id,
             &self.config.channel_id,
@@ -1448,10 +1535,13 @@ impl PropletService {
         #[derive(serde::Serialize)]
         struct RegistryRequest {
             app_name: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            digest: Option<String>,
         }
 
         let req = RegistryRequest {
             app_name: app_name.to_string(),
+            digest,
         };
         self.pubsub.publish(&topic, &req, self.config.qos()).await?;
 
@@ -1459,50 +1549,142 @@ impl PropletService {
         Ok(())
     }
 
-    async fn wait_for_binary(&self, app_name: &str) -> Result<Vec<u8>> {
-        let timeout = tokio::time::Duration::from_secs(60);
-        let start = tokio::time::Instant::now();
-        let polling_interval = tokio::time::Duration::from_secs(5);
+    async fn cached_artifact(&self, key: &str) -> Option<ArtifactVersion> {
+        self.artifact_cache.lock().await.get(key)
+    }
+
+    /// Caches an artifact if it can be revalidated later and looks like Wasm,
+    /// so that a bad download is not reused by the next attempt.
+    async fn store_artifact(&self, key: &str, version: Option<String>, data: &Arc<Vec<u8>>) {
+        if let Some(version) = version
+            && data.starts_with(WASM_MAGIC)
+        {
+            self.artifact_cache.lock().await.put(
+                key.to_string(),
+                ArtifactVersion {
+                    version,
+                    data: data.clone(),
+                },
+                data.len(),
+            );
+        }
+    }
+
+    async fn fetch_from_http(&self, url: &str) -> Result<Vec<u8>> {
+        let cached = self.cached_artifact(url).await;
+        let etag = cached.as_ref().map(|c| c.version.as_str());
+
+        match (
+            fetch_wasm_from_http(&self.http_client, url, etag).await?,
+            cached,
+        ) {
+            (HttpFetch::NotModified, Some(cached)) => {
+                info!("Using cached wasm artifact for {}", url);
+                Ok(Arc::unwrap_or_clone(cached.data))
+            }
+            (HttpFetch::NotModified, None) => Err(anyhow::anyhow!(
+                "unexpected HTTP 304 fetching wasm from {url}"
+            )),
+            (HttpFetch::Fetched { binary, etag }, _) => {
+                self.metrics.wasm_fetch_bytes.inc_by(binary.len() as u64);
+                let binary = Arc::new(binary);
+                self.store_artifact(url, etag, &binary).await;
+                Ok(Arc::unwrap_or_clone(binary))
+            }
+        }
+    }
+
+    async fn fetch_from_registry(&self, app_name: &str) -> Result<Vec<u8>> {
+        let lock = self
+            .fetch_locks
+            .lock()
+            .await
+            .entry(app_name.to_string())
+            .or_default()
+            .clone();
+        let _guard = lock.lock().await;
+
+        // Chunks are broadcast, so a complete set requested by another proplet
+        // may be buffered here. It may be outdated by now: keep it only as a
+        // cache candidate, to be revalidated below.
+        while let Some((digest, binary)) = self.take_assembled(app_name).await {
+            self.store_artifact(app_name, digest, &Arc::new(binary))
+                .await;
+        }
+
+        let cached = self.cached_artifact(app_name).await;
+        let requested_at = Instant::now();
+
+        info!("Requesting binary from registry: {}", app_name);
+        self.request_binary_from_registry(app_name, cached.as_ref().map(|c| c.version.clone()))
+            .await?;
+
+        self.wait_for_binary(app_name, cached, requested_at).await
+    }
+
+    /// Waits until the proxy either confirms that `cached` is current or sends
+    /// a complete set of chunks.
+    async fn wait_for_binary(
+        &self,
+        app_name: &str,
+        cached: Option<ArtifactVersion>,
+        requested_at: Instant,
+    ) -> Result<Vec<u8>> {
+        let timeout = self.config.chunk_wait_timeout();
+        let mut ready_rx = self.chunk_ready_tx.subscribe();
 
         loop {
-            if start.elapsed() > timeout {
+            if let Some(cached) = &cached
+                && self
+                    .not_modified
+                    .lock()
+                    .await
+                    .get(app_name)
+                    .is_some_and(|(digest, at)| *digest == cached.version && *at >= requested_at)
+            {
+                info!("Using cached wasm artifact for {}", app_name);
+                return Ok(cached.data.as_ref().clone());
+            }
+
+            if let Some((digest, binary)) = self.take_assembled(app_name).await {
+                self.metrics.wasm_fetch_bytes.inc_by(binary.len() as u64);
+                let binary = Arc::new(binary);
+                self.store_artifact(app_name, digest, &binary).await;
+                return Ok(Arc::unwrap_or_clone(binary));
+            }
+
+            // The sender lives as long as self, so changed() cannot fail here.
+            let remaining = timeout.saturating_sub(requested_at.elapsed());
+            if tokio::time::timeout(remaining, ready_rx.changed())
+                .await
+                .is_err()
+            {
                 return Err(anyhow::anyhow!("Timeout waiting for binary chunks"));
             }
-
-            let assembled = self.try_assemble_chunks(app_name).await?;
-            if let Some(binary) = assembled {
-                return Ok(binary);
-            }
-
-            tokio::time::sleep(polling_interval).await;
         }
     }
 
-    async fn fetch_wasm_from_http(&self, url: &str) -> Result<Vec<u8>> {
-        fetch_wasm_from_http(&self.http_client, url).await
-    }
+    /// Removes a complete set of chunks for the app and returns its digest and
+    /// contents.
+    async fn take_assembled(&self, app_name: &str) -> Option<(Option<String>, Vec<u8>)> {
+        let ((_, digest), state) = {
+            let mut assembly = self.chunk_assembly.lock().await;
+            let key = assembly
+                .iter()
+                .find(|((name, _), state)| name == app_name && state.is_complete())
+                .map(|(key, _)| key.clone())?;
+            assembly.remove_entry(&key)?
+        };
 
-    async fn try_assemble_chunks(&self, app_name: &str) -> Result<Option<Vec<u8>>> {
-        let mut assembly = self.chunk_assembly.lock().await;
+        let binary = state.assemble();
+        info!(
+            "Assembled binary for app '{}', size: {} bytes from {} chunks",
+            app_name,
+            binary.len(),
+            state.total_chunks
+        );
 
-        if let Some(state) = assembly.get(app_name)
-            && state.is_complete()
-        {
-            let binary = state.assemble();
-
-            info!(
-                "Assembled binary for app '{}', size: {} bytes from {} chunks",
-                app_name,
-                binary.len(),
-                state.total_chunks
-            );
-
-            assembly.remove(app_name);
-
-            return Ok(Some(binary));
-        }
-
-        Ok(None)
+        Some((digest, binary))
     }
 
     async fn publish_result(
@@ -1746,11 +1928,28 @@ fn build_http_client(ca_cert_path: Option<&str>, insecure_skip_verify: bool) -> 
     })
 }
 
-async fn fetch_wasm_from_http(client: &HttpClient, url: &str) -> Result<Vec<u8>> {
+#[derive(Debug)]
+enum HttpFetch {
+    /// The server confirmed that the given `ETag` is still current.
+    NotModified,
+    Fetched {
+        binary: Vec<u8>,
+        etag: Option<String>,
+    },
+}
+
+async fn fetch_wasm_from_http(
+    client: &HttpClient,
+    url: &str,
+    known_etag: Option<&str>,
+) -> Result<HttpFetch> {
     use futures_util::StreamExt;
 
-    let response = client
-        .get(url)
+    let mut request = client.get(url);
+    if let Some(etag) = known_etag {
+        request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    let response = request
         .send()
         .await
         .with_context(|| format!("Failed to connect to {}", url))?;
@@ -1763,6 +1962,16 @@ async fn fetch_wasm_from_http(client: &HttpClient, url: &str) -> Result<Vec<u8>>
             url
         ));
     }
+
+    if status == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(HttpFetch::NotModified);
+    }
+
+    let etag = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
 
     let content_type = response
         .headers()
@@ -1806,7 +2015,7 @@ async fn fetch_wasm_from_http(client: &HttpClient, url: &str) -> Result<Vec<u8>>
     }
 
     debug!("Fetched wasm from {}, size: {} bytes", url, binary.len());
-    Ok(binary)
+    Ok(HttpFetch::Fetched { binary, etag })
 }
 
 #[cfg(test)]
@@ -1902,10 +2111,13 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            let result = fetch_wasm_from_http(&make_client(), &server.uri()).await;
+            let result = fetch_wasm_from_http(&make_client(), &server.uri(), None).await;
             if c.expect_ok {
                 assert!(result.is_ok(), "case '{}': expected ok", c.desc);
-                assert_eq!(result.unwrap(), c.body, "case '{}': body mismatch", c.desc);
+                let HttpFetch::Fetched { binary, .. } = result.unwrap() else {
+                    panic!("case '{}': expected a body", c.desc);
+                };
+                assert_eq!(binary, c.body, "case '{}': body mismatch", c.desc);
             } else {
                 assert!(result.is_err(), "case '{}': expected error", c.desc);
                 if let Some(msg) = c.expect_err_contains {
@@ -1930,8 +2142,253 @@ mod tests {
             .mount(&server)
             .await;
 
-        let result = fetch_wasm_from_http(&make_client(), &server.uri()).await;
+        let result = fetch_wasm_from_http(&make_client(), &server.uri(), None).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("size limit"));
+    }
+
+    struct TestRuntime;
+
+    #[async_trait::async_trait]
+    impl Runtime for TestRuntime {
+        async fn start_app(&self, _ctx: RuntimeContext, _config: StartConfig) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        async fn stop_app(&self, _id: String) -> Result<()> {
+            Ok(())
+        }
+
+        async fn get_pid(&self, _id: &str) -> Result<Option<u32>> {
+            Ok(None)
+        }
+    }
+
+    async fn make_test_service(
+        mut config: PropletConfig,
+    ) -> (Arc<PropletService>, rumqttc::EventLoop) {
+        config.tenant_id = "tenant".to_string();
+        config.channel_id = "channel".to_string();
+        config.entity_id = "proplet".to_string();
+        config.api_key = "key".to_string();
+        config.collect_system_info = false;
+        let mqtt_config = crate::mqtt::MqttConfig {
+            address: "tcp://127.0.0.1:1883".to_string(),
+            entity_id: "test".to_string(),
+            timeout: Duration::from_secs(1),
+            qos: rumqttc::QoS::AtMostOnce,
+            keep_alive: Duration::from_secs(30),
+            max_packet_size: 1024,
+            inflight: 10,
+            request_channel_capacity: 10,
+            username: "user".to_string(),
+            password: "pass".to_string(),
+            tls_ca_cert: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            tls_insecure_skip_verify: false,
+        };
+        let (pubsub, eventloop) = PubSub::new(mqtt_config).await.unwrap();
+        let metrics = Arc::new(PropletMetrics::new().unwrap());
+        let service = Arc::new(PropletService::new(
+            config,
+            pubsub,
+            Arc::new(TestRuntime),
+            None,
+            metrics,
+        ));
+        // Publishing fails once the event loop is dropped, so tests keep it.
+        (service, eventloop)
+    }
+
+    // With the clock paused, time only advances while every task is waiting on a
+    // timer, so any fixed delay before the task finishes shows up in `elapsed`.
+    #[tokio::test(start_paused = true)]
+    async fn test_short_task_does_not_wait_for_monitoring() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let (svc, _eventloop) = make_test_service(PropletConfig::default()).await;
+        let started = Instant::now();
+        svc.handle_start_command(MqttMessage {
+            topic: "m/tenant/c/channel/control/manager/start".to_string(),
+            payload: serde_json::json!({
+                "id": "task",
+                "name": "run",
+                "state": 0,
+                "file": STANDARD.encode(V1),
+            })
+            .to_string()
+            .into_bytes(),
+            is_reconnect: false,
+        })
+        .await
+        .unwrap();
+
+        while !svc.running_tasks.lock().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(started.elapsed() < Duration::from_millis(50));
+    }
+
+    const V1: &[u8] = b"\0asm version one";
+    const V2: &[u8] = b"\0asm version two";
+
+    async fn send_registry_message(svc: &PropletService, message: serde_json::Value) {
+        svc.handle_chunk(MqttMessage {
+            topic: "m/tenant/c/channel/registry/server".to_string(),
+            payload: message.to_string().into_bytes(),
+            is_reconnect: false,
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn send_chunks(svc: &PropletService, digest: Option<&str>, data: &[u8]) {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let (first, second) = data.split_at(data.len() / 2);
+        for (idx, part) in [first, second].into_iter().enumerate() {
+            let mut message = serde_json::json!({
+                "app_name": "app",
+                "chunk_idx": idx,
+                "total_chunks": 2,
+                "data": STANDARD.encode(part),
+            });
+            if let Some(digest) = digest {
+                message["digest"] = digest.into();
+            }
+            send_registry_message(svc, message).await;
+        }
+    }
+
+    async fn send_not_modified(svc: &PropletService, digest: &str) {
+        send_registry_message(
+            svc,
+            serde_json::json!({"app_name": "app", "digest": digest, "not_modified": true}),
+        )
+        .await;
+    }
+
+    /// Starts a fetch and gives it time to send its request and start waiting.
+    async fn start_fetch(svc: &Arc<PropletService>) -> tokio::task::JoinHandle<Result<Vec<u8>>> {
+        let svc = svc.clone();
+        let fetch = tokio::spawn(async move { svc.fetch_from_registry("app").await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        fetch
+    }
+
+    async fn finish(fetch: tokio::task::JoinHandle<Result<Vec<u8>>>) -> Vec<u8> {
+        tokio::time::timeout(Duration::from_millis(500), fetch)
+            .await
+            .expect("fetch should finish as soon as the reply arrives")
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_registry_fetch_revalidates_cached_artifact() {
+        let (svc, _eventloop) = make_test_service(PropletConfig::default()).await;
+
+        let fetch = start_fetch(&svc).await;
+        send_chunks(&svc, Some("v1"), V1).await;
+        assert_eq!(finish(fetch).await, V1);
+
+        // The cached copy is not used until the proxy confirms it.
+        let fetch = start_fetch(&svc).await;
+        assert!(!fetch.is_finished());
+        send_not_modified(&svc, "v1").await;
+        assert_eq!(finish(fetch).await, V1);
+
+        // An earlier confirmation does not count, and a new build replaces it.
+        let fetch = start_fetch(&svc).await;
+        assert!(!fetch.is_finished());
+        send_chunks(&svc, Some("v2"), V2).await;
+        assert_eq!(finish(fetch).await, V2);
+        assert_eq!(svc.cached_artifact("app").await.unwrap().version, "v2");
+    }
+
+    #[tokio::test]
+    async fn test_registry_fetch_does_not_run_outdated_broadcast_chunks() {
+        let (svc, _eventloop) = make_test_service(PropletConfig::default()).await;
+
+        // Another proplet requested the old build.
+        send_chunks(&svc, Some("v1"), V1).await;
+
+        let fetch = start_fetch(&svc).await;
+        assert!(!fetch.is_finished());
+        send_chunks(&svc, Some("v2"), V2).await;
+        assert_eq!(finish(fetch).await, V2);
+    }
+
+    #[tokio::test]
+    async fn test_registry_fetch_without_digest_is_not_cached() {
+        let (svc, _eventloop) = make_test_service(PropletConfig::default()).await;
+
+        let fetch = start_fetch(&svc).await;
+        send_chunks(&svc, None, V1).await;
+        assert_eq!(finish(fetch).await, V1);
+        assert_eq!(svc.cached_artifact("app").await, None);
+    }
+
+    #[tokio::test]
+    async fn test_invalid_wasm_is_not_cached() {
+        let (svc, _eventloop) = make_test_service(PropletConfig::default()).await;
+        svc.store_artifact("app", Some("v1".to_string()), &Arc::new(b"oops".to_vec()))
+            .await;
+        assert_eq!(svc.cached_artifact("app").await, None);
+    }
+
+    #[tokio::test]
+    async fn test_parallel_registry_fetches_both_finish() {
+        let (svc, _eventloop) = make_test_service(PropletConfig {
+            artifact_cache_enabled: false,
+            ..Default::default()
+        })
+        .await;
+
+        let first = start_fetch(&svc).await;
+        let second = start_fetch(&svc).await;
+        send_chunks(&svc, Some("v1"), V1).await;
+        assert_eq!(finish(first).await, V1);
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        send_chunks(&svc, Some("v1"), V1).await;
+        assert_eq!(finish(second).await, V1);
+    }
+
+    #[tokio::test]
+    async fn test_http_fetch_revalidates_with_etag() {
+        use wiremock::matchers::header;
+
+        let server = MockServer::start().await;
+        let (svc, _eventloop) = make_test_service(PropletConfig::default()).await;
+        let respond = |etag: &str, body: &[u8]| {
+            ResponseTemplate::new(200)
+                .insert_header("etag", etag)
+                .set_body_bytes(body)
+        };
+
+        Mock::given(method("GET"))
+            .respond_with(respond("\"1\"", V1))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(svc.fetch_from_http(&server.uri()).await.unwrap(), V1);
+
+        let not_modified = Mock::given(method("GET"))
+            .and(header("if-none-match", "\"1\""))
+            .respond_with(ResponseTemplate::new(304))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        assert_eq!(svc.fetch_from_http(&server.uri()).await.unwrap(), V1);
+        drop(not_modified);
+
+        Mock::given(method("GET"))
+            .respond_with(respond("\"2\"", V2))
+            .mount(&server)
+            .await;
+        assert_eq!(svc.fetch_from_http(&server.uri()).await.unwrap(), V2);
     }
 }

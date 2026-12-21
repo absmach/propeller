@@ -33,7 +33,11 @@ impl Proplet {
     pub fn set_alive(&mut self, alive: bool) {
         self.alive = alive;
         if alive {
+            const ALIVE_HISTORY_LIMIT: usize = 10;
             self.alive_history.push(SystemTime::now());
+            if self.alive_history.len() > ALIVE_HISTORY_LIMIT {
+                self.alive_history.remove(0);
+            }
         }
     }
 }
@@ -159,6 +163,16 @@ pub struct Chunk {
     pub total_chunks: usize,
     #[serde(deserialize_with = "deserialize_base64")]
     pub data: Vec<u8>,
+    #[serde(default)]
+    pub digest: Option<String>,
+}
+
+/// Sent by the proxy instead of chunks when the requested digest is current.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactNotModified {
+    pub app_name: String,
+    pub digest: String,
+    pub not_modified: bool,
 }
 
 fn deserialize_base64<'de, D>(deserializer: D) -> std::result::Result<Vec<u8>, D::Error>

@@ -89,7 +89,14 @@ impl PubSub {
             mqtt_options.set_transport(transport);
         }
 
-        let (client, eventloop) = AsyncClient::new(mqtt_options, config.request_channel_capacity);
+        let (client, mut eventloop) =
+            AsyncClient::new(mqtt_options, config.request_channel_capacity);
+
+        // Control messages are small and QoS 2 needs several per publish. With
+        // Nagle's algorithm each can be held until the previous one is acked.
+        let mut network_options = eventloop.network_options();
+        network_options.set_tcp_nodelay(true);
+        eventloop.set_network_options(network_options);
 
         info!("MQTT client created (TLS: {})", use_tls);
 

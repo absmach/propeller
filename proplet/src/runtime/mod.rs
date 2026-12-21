@@ -45,6 +45,9 @@ pub trait Runtime: Send + Sync {
     /// - The platform does not support PID retrieval
     async fn get_pid(&self, id: &str) -> Result<Option<u32>>;
 
+    /// Frees compiled modules that have not been used recently.
+    async fn remove_expired_modules(&self) {}
+
     async fn precompile(&self, _config: StartConfig) -> Result<()> {
         Err(anyhow::anyhow!(
             "latent tasks are not supported by this runtime"

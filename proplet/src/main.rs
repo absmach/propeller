@@ -1,3 +1,4 @@
+mod cache;
 mod config;
 mod hal;
 mod hal_component;
@@ -130,15 +131,18 @@ async fn main() -> Result<()> {
                  Install wasmtime or set PROPLET_EXTERNAL_WASM_RUNTIME to a valid path",
                 external_runtime
             );
-            Arc::new(WasmtimeRuntime::new_with_options(
-                config.hal_enabled,
-                config.http_enabled,
-                config.usb_enabled,
-                config.preopened_dirs.clone(),
-                config.http_proxy_port,
-                config.http_tls_ca_cert.as_deref(),
-                config.http_tls_insecure_skip_verify,
-            )?)
+            Arc::new(
+                WasmtimeRuntime::new_with_options(
+                    config.hal_enabled,
+                    config.http_enabled,
+                    config.usb_enabled,
+                    config.preopened_dirs.clone(),
+                    config.http_proxy_port,
+                    config.http_tls_ca_cert.as_deref(),
+                    config.http_tls_insecure_skip_verify,
+                )?
+                .with_module_cache(config.module_cache_max_bytes, config.artifact_cache_ttl()),
+            )
         } else {
             info!("Using external Wasm runtime: {}", external_runtime);
 
@@ -176,15 +180,18 @@ async fn main() -> Result<()> {
             );
         }
 
-        Arc::new(WasmtimeRuntime::new_with_options(
-            config.hal_enabled,
-            config.http_enabled,
-            config.usb_enabled,
-            config.preopened_dirs.clone(),
-            config.http_proxy_port,
-            config.http_tls_ca_cert.as_deref(),
-            config.http_tls_insecure_skip_verify,
-        )?)
+        Arc::new(
+            WasmtimeRuntime::new_with_options(
+                config.hal_enabled,
+                config.http_enabled,
+                config.usb_enabled,
+                config.preopened_dirs.clone(),
+                config.http_proxy_port,
+                config.http_tls_ca_cert.as_deref(),
+                config.http_tls_insecure_skip_verify,
+            )?
+            .with_module_cache(config.module_cache_max_bytes, config.artifact_cache_ttl()),
+        )
     };
 
     let plugin_registry = if let Some(ref dir) = config.plugin_dir {

@@ -25,8 +25,7 @@ pub struct SystemMonitor {
 
 impl SystemMonitor {
     pub fn new(_default_profile: MonitoringProfile) -> Self {
-        let mut system = System::new_all().expect("failed to initialize system information");
-        system.refresh_all();
+        let system = System::new().expect("failed to initialize system information");
 
         Self {
             tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -45,7 +44,7 @@ impl SystemMonitor {
         sys.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[pid]),
             true,
-            ProcessRefreshKind::default()
+            ProcessRefreshKind::nothing()
                 .with_cpu()
                 .with_memory()
                 .with_disk_usage(),
@@ -166,7 +165,7 @@ impl SystemMonitor {
             sys.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&[pid_val]),
                 true,
-                ProcessRefreshKind::default()
+                ProcessRefreshKind::nothing()
                     .with_cpu()
                     .with_memory()
                     .with_disk_usage(),

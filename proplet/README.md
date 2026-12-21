@@ -19,24 +19,29 @@ cargo build --release
 
 ## Configure
 
-| Variable                        | Description                                                 | Default                |
-| ------------------------------- | ----------------------------------------------------------- | ---------------------- |
-| `PROPLET_LOG_LEVEL`             | Log level (`debug`, `info`, `warn`, `error`)                | `info`                 |
-| `PROPLET_INSTANCE_ID`           | Unique ID for this instance                                 | Generated UUID         |
-| `PROPLET_MQTT_ADDRESS`          | MQTT broker address                                         | `tcp://localhost:1883` |
-| `PROPLET_MQTT_TIMEOUT`          | MQTT operation timeout (seconds)                            | `30`                   |
-| `PROPLET_MQTT_QOS`              | MQTT Quality of Service level                               | `2`                    |
-| `PROPLET_LIVELINESS_INTERVAL`   | Heartbeat interval in seconds                               | `10`                   |
-| `PROPLET_TENANT_ID`             | Propeller tenant ID                                         |                        |
-| `PROPLET_CHANNEL_ID`            | Propeller channel ID                                        |                        |
-| `PROPLET_ENTITY_ID`             | MQTT entity ID                                              |                        |
-| `PROPLET_API_KEY`               | MQTT entity key                                             |                        |
-| `PROPLET_EXTERNAL_WASM_RUNTIME` | Path to external Wasm runtime; uses Wasmtime if unset       | `""` (empty)           |
-| `PROPLET_HAL_ENABLED`           | Expose the ELASTIC TEE HAL to workloads (see HAL section)   | `true`                 |
-| `PROPLET_TEE_ENABLED`           | Force the TEE runtime on/off, overriding auto-detection     | (unset)                |
-| `PROPLET_KBS_URI`               | Key Broker Service URL (required for encrypted workloads)   |                        |
-| `PROPLET_AA_CONFIG_PATH`        | Path to the Attestation Agent config file (`.toml`/`.json`) |                        |
-| `PROPLET_LAYER_STORE_PATH`      | OCI layer cache path                                        | `/tmp/proplet/layers`  |
+| Variable                           | Description                                                                                                               | Default                |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
+| `PROPLET_LOG_LEVEL`                | Log level (`debug`, `info`, `warn`, `error`)                                                                              | `info`                 |
+| `PROPLET_INSTANCE_ID`              | Unique ID for this instance                                                                                               | Generated UUID         |
+| `PROPLET_MQTT_ADDRESS`             | MQTT broker address                                                                                                       | `tcp://localhost:1883` |
+| `PROPLET_MQTT_TIMEOUT`             | MQTT operation timeout (seconds)                                                                                          | `30`                   |
+| `PROPLET_MQTT_QOS`                 | MQTT Quality of Service level                                                                                             | `2`                    |
+| `PROPLET_LIVELINESS_INTERVAL`      | Heartbeat interval in seconds                                                                                             | `10`                   |
+| `PROPLET_TENANT_ID`                | Propeller tenant ID                                                                                                       |                        |
+| `PROPLET_CHANNEL_ID`               | Propeller channel ID                                                                                                      |                        |
+| `PROPLET_ENTITY_ID`                | MQTT entity ID                                                                                                            |                        |
+| `PROPLET_API_KEY`                  | MQTT entity key                                                                                                           |                        |
+| `PROPLET_EXTERNAL_WASM_RUNTIME`    | Path to external Wasm runtime; uses Wasmtime if unset                                                                     | `""` (empty)           |
+| `PROPLET_HAL_ENABLED`              | Expose the ELASTIC TEE HAL to workloads (see HAL section)                                                                 | `true`                 |
+| `PROPLET_TEE_ENABLED`              | Force the TEE runtime on/off, overriding auto-detection                                                                   | (unset)                |
+| `PROPLET_KBS_URI`                  | Key Broker Service URL (required for encrypted workloads)                                                                 |                        |
+| `PROPLET_AA_CONFIG_PATH`           | Path to the Attestation Agent config file (`.toml`/`.json`)                                                               |                        |
+| `PROPLET_LAYER_STORE_PATH`         | OCI layer cache path                                                                                                      | `/tmp/proplet/layers`  |
+| `PROPLET_CHUNK_WAIT_TIMEOUT`       | Timeout waiting for artifact chunks (seconds)                                                                             | `60`                   |
+| `PROPLET_ARTIFACT_CACHE_ENABLED`   | Cache fetched Wasm artifacts in memory; each start first checks that the copy is current (registry digest or HTTP `ETag`) | `true`                 |
+| `PROPLET_ARTIFACT_CACHE_MAX_BYTES` | Maximum in-memory artifact cache size in bytes                                                                            | `33554432` (32 MiB)    |
+| `PROPLET_ARTIFACT_CACHE_TTL`       | Seconds an unused artifact or compiled module stays cached (`0` = no expiry); expired entries are freed within a minute                     | `300`                  |
+| `PROPLET_MODULE_CACHE_MAX_BYTES` | Maximum size of compiled modules kept for reuse, in bytes (`0` = disabled). Applies to the in-process Wasmtime runtime | `33554432` (32 MiB) |
 
 ## Run without TEE
 

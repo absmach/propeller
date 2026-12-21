@@ -4684,6 +4684,7 @@ dependencies = [
  "prometheus",
  "reqwest 0.13.5",
  "resource_uri",
+ "ring",
  "rumqttc",
  "rustls",
  "rustls-pemfile",

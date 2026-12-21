@@ -63,6 +63,11 @@ pub struct PropletConfig {
     pub aa_config_path: Option<String>,
     pub layer_store_path: String,
     pub pull_concurrent_limit: usize,
+    pub chunk_wait_timeout: u64,
+    pub artifact_cache_enabled: bool,
+    pub artifact_cache_max_bytes: usize,
+    pub artifact_cache_ttl: u64,
+    pub module_cache_max_bytes: usize,
     pub hal_enabled: bool,
     pub http_enabled: bool,
     pub usb_enabled: bool,
@@ -111,6 +116,11 @@ impl Default for PropletConfig {
             aa_config_path: None,
             layer_store_path: "/tmp/proplet/layers".to_string(),
             pull_concurrent_limit: 4,
+            chunk_wait_timeout: 60,
+            artifact_cache_enabled: true,
+            artifact_cache_max_bytes: 32 * 1024 * 1024,
+            artifact_cache_ttl: 300,
+            module_cache_max_bytes: 32 * 1024 * 1024,
             hal_enabled: true,
             http_enabled: false,
             usb_enabled: false,
@@ -398,6 +408,34 @@ impl PropletConfig {
                 config.pull_concurrent_limit = limit;
             }
 
+            if let Ok(val) = env::var("PROPLET_CHUNK_WAIT_TIMEOUT")
+                && let Ok(timeout) = val.parse()
+            {
+                config.chunk_wait_timeout = timeout;
+            }
+
+            if let Ok(val) = env::var("PROPLET_ARTIFACT_CACHE_ENABLED") {
+                config.artifact_cache_enabled = !is_falsy(&val);
+            }
+
+            if let Ok(val) = env::var("PROPLET_ARTIFACT_CACHE_MAX_BYTES")
+                && let Ok(max_bytes) = val.parse()
+            {
+                config.artifact_cache_max_bytes = max_bytes;
+            }
+
+            if let Ok(val) = env::var("PROPLET_ARTIFACT_CACHE_TTL")
+                && let Ok(ttl) = val.parse()
+            {
+                config.artifact_cache_ttl = ttl;
+            }
+
+            if let Ok(val) = env::var("PROPLET_MODULE_CACHE_MAX_BYTES")
+                && let Ok(max_bytes) = val.parse()
+            {
+                config.module_cache_max_bytes = max_bytes;
+            }
+
             if let Ok(val) = env::var("PROPLET_HAL_ENABLED") {
                 config.hal_enabled = is_truthy(&val);
             }
@@ -517,6 +555,14 @@ impl PropletConfig {
     pub fn metrics_interval(&self) -> Duration {
         Duration::from_secs(self.metrics_interval)
     }
+
+    pub fn chunk_wait_timeout(&self) -> Duration {
+        Duration::from_secs(self.chunk_wait_timeout)
+    }
+
+    pub fn artifact_cache_ttl(&self) -> Duration {
+        Duration::from_secs(self.artifact_cache_ttl)
+    }
 }
 
 #[cfg(test)]
@@ -555,6 +601,11 @@ mod tests {
         assert_eq!(config.mqtt_timeout, 30);
         assert_eq!(config.mqtt_qos, 2);
         assert_eq!(config.liveliness_interval, 10);
+        assert_eq!(config.chunk_wait_timeout, 60);
+        assert!(config.artifact_cache_enabled);
+        assert_eq!(config.artifact_cache_max_bytes, 32 * 1024 * 1024);
+        assert_eq!(config.artifact_cache_ttl, 300);
+        assert_eq!(config.module_cache_max_bytes, 32 * 1024 * 1024);
         assert!(config.tenant_id.is_empty());
         assert!(config.channel_id.is_empty());
         assert!(config.entity_id.is_empty());
@@ -744,6 +795,28 @@ mod tests {
     }
 
     #[test]
+    fn test_proplet_config_from_env_benchmark_tuning() {
+        let _lock = env_lock();
+        set_env_var("PROPLET_CHUNK_WAIT_TIMEOUT", "5");
+        set_env_var("PROPLET_ARTIFACT_CACHE_ENABLED", "false");
+        set_env_var("PROPLET_ARTIFACT_CACHE_MAX_BYTES", "1048576");
+        set_env_var("PROPLET_ARTIFACT_CACHE_TTL", "30");
+        set_env_var("PROPLET_MODULE_CACHE_MAX_BYTES", "0");
+        let config = PropletConfig::from_env();
+        remove_env_var("PROPLET_CHUNK_WAIT_TIMEOUT");
+        remove_env_var("PROPLET_ARTIFACT_CACHE_ENABLED");
+        remove_env_var("PROPLET_ARTIFACT_CACHE_MAX_BYTES");
+        remove_env_var("PROPLET_ARTIFACT_CACHE_TTL");
+        remove_env_var("PROPLET_MODULE_CACHE_MAX_BYTES");
+
+        assert_eq!(config.chunk_wait_timeout(), Duration::from_secs(5));
+        assert!(!config.artifact_cache_enabled);
+        assert_eq!(config.artifact_cache_max_bytes, 1_048_576);
+        assert_eq!(config.artifact_cache_ttl(), Duration::from_secs(30));
+        assert_eq!(config.module_cache_max_bytes, 0);
+    }
+
+    #[test]
     fn test_proplet_config_from_env_mqtt_timeout_invalid() {
         let _lock = env_lock();
         set_env_var("PROPLET_MQTT_TIMEOUT", "not-a-number");
@@ -778,6 +851,11 @@ mod tests {
             "PROPLET_API_KEY",
             "PROPLET_MANAGER_K8S_NAMESPACE",
             "PROPLET_EXTERNAL_WASM_RUNTIME",
+            "PROPLET_CHUNK_WAIT_TIMEOUT",
+            "PROPLET_ARTIFACT_CACHE_ENABLED",
+            "PROPLET_ARTIFACT_CACHE_MAX_BYTES",
+            "PROPLET_ARTIFACT_CACHE_TTL",
+            "PROPLET_MODULE_CACHE_MAX_BYTES",
         ];
 
         for var in &vars_to_clear {
