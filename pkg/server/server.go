@@ -5,7 +5,9 @@ import (
 	"crypto/tls"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"syscall"
@@ -26,6 +28,19 @@ type Config struct {
 	MaxHeaderBytes    int           `env:"SERVER_MAX_HEADER_BYTES"    envDefault:"1048576"`
 }
 
+// Hostname accepts IPv6 literals with or without the brackets used in URLs.
+// Use the same host for policy validation and the actual TCP listener.
+func (c Config) Hostname() string {
+	if len(c.Host) > 2 && c.Host[0] == '[' && c.Host[len(c.Host)-1] == ']' {
+		host := c.Host[1 : len(c.Host)-1]
+		if ip, err := netip.ParseAddr(host); err == nil && ip.Is6() {
+			return host
+		}
+	}
+
+	return c.Host
+}
+
 type Server interface {
 	Start() error
 	Stop() error
@@ -41,7 +56,7 @@ type HTTPServer struct {
 }
 
 func NewServer(ctx context.Context, cancel context.CancelFunc, name string, cfg Config, handler http.Handler, logger *slog.Logger) Server {
-	addr := fmt.Sprintf("%s:%s", cfg.Host, cfg.Port)
+	addr := net.JoinHostPort(cfg.Hostname(), cfg.Port)
 
 	return &HTTPServer{
 		server: &http.Server{

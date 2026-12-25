@@ -470,6 +470,34 @@ func TestAuthenticatedInput(t *testing.T) {
 	}
 }
 
+func TestDispatchDecisions(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	run := f.run()
+	bg, err := f.Background(t.Context(), run.Tenant)
+	require.NoError(t, err)
+	caller, err := f.Authenticate(t.Context(), "user-token")
+	require.NoError(t, err)
+	require.ErrorIs(t, f.AuthorizeBackgroundDispatch(caller, run, "worker"), execution.ErrUnapproved)
+	require.ErrorIs(t, f.AuthorizeBackgroundDispatch(t.Context(), run, "wrong"), execution.ErrUnapproved)
+
+	outage := `{"errors":[{"message":"temporary failure"}],"data":null}`
+	f.roles.Store(&outage)
+	err = f.AuthorizeBackgroundDispatch(t.Context(), run, "worker")
+	require.ErrorIs(t, err, authz.ErrUnavailable)
+	require.ErrorIs(t, err, execution.ErrNotReady)
+	require.ErrorIs(t, f.AuthorizeDispatch(bg, run, "worker"), execution.ErrNotReady)
+	f.roles.Store(nil)
+	f.runnerStatus.Store(503)
+	require.ErrorIs(t, f.AuthorizeBackgroundDispatch(t.Context(), run, "worker"), execution.ErrNotReady)
+	f.runnerStatus.Store(401)
+	err = f.AuthorizeBackgroundDispatch(t.Context(), run, "worker")
+	require.ErrorIs(t, err, authz.ErrUnauthorized)
+	require.NotErrorIs(t, err, execution.ErrNotReady)
+	f.runnerStatus.Store(0)
+	require.NoError(t, f.AuthorizeBackgroundDispatch(t.Context(), run, "worker"))
+}
+
 func TestScheduleDecisions(t *testing.T) {
 	t.Parallel()
 	f := setup(t)

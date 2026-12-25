@@ -162,8 +162,12 @@ a trusted certificate. HTTP is accepted only on numeric loopback for tests.
   `schedule` on that trigger's invoke rule to the exact schedule ID.
   Schedule configuration checks the caller's own token for invocation.
   No system user, worker, scheduler or broker credential supplies `runAs`.
-* Pass `a.AuthorizeDispatch` to [dispatch.New](../dispatch/README.md) for
-  **every** dispatch, including source, schedule, retry and resumed work.
+* Pass `a.AuthorizeBackgroundDispatch` to the Manager queue runner. It
+  constructs a tenant context for each placement and rejects an existing
+  caller context. Use `a.AuthorizeDispatch` for an authenticated caller.
+  Both checks report temporary outages as `execution.ErrNotReady` so the
+  [dispatcher](../dispatch/README.md) can defer the attempt before sending.
+  A revoked credential blocks dispatch without an automatic retry.
   The dispatcher verifies the pinned revision, component and worker.
   The authority rechecks current actor and runner grants.
 * Use `AuthorizeAction(ctx, run)` immediately before an effect or a
