@@ -10,10 +10,10 @@ mod tests;
 use admission::Admission;
 pub use profile::{Deployment, FunctionVersion, Limits};
 use sandbox::Budget;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::Semaphore;
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until, timeout_at};
 use wasmtime::Engine;
 use wasmtime::component::InstancePre;
 
@@ -91,10 +91,58 @@ impl Loaded {
     }
 }
 
+struct Cache {
+    ready: Vec<Arc<Loaded>>,
+    // Unload removes the binding immediately. Keep charging an image until
+    // the last invocation drops its strong reference, including on cancellation.
+    images: Vec<Weak<Loaded>>,
+    worker_bytes: usize,
+    tenant_bytes: usize,
+}
+
+impl Cache {
+    fn publish(&mut self, entry: Loaded, deadline: Instant) -> Result<(), ExecutionError> {
+        self.images.retain(|image| image.strong_count() > 0);
+        let mut worker = entry.size();
+        let mut tenant = worker;
+        for image in self.images.iter().filter_map(Weak::upgrade) {
+            worker += image.size();
+            if image.deployment.tenant == entry.deployment.tenant {
+                tenant += image.size();
+            }
+        }
+        let bindings = self
+            .ready
+            .iter()
+            .filter(|e| e.deployment.tenant == entry.deployment.tenant);
+        // Check under the cache lock. The timer may have expired while the
+        // probe was completing or while publication waited for the lock.
+        check_deadline(deadline)?;
+        if self.ready.len() >= 64
+            || bindings.count() >= 16
+            || worker > self.worker_bytes
+            || tenant > self.tenant_bytes
+        {
+            return Err(Busy);
+        }
+        let entry = Arc::new(entry);
+        self.images.push(Arc::downgrade(&entry));
+        self.ready.push(entry);
+        Ok(())
+    }
+}
+
+fn check_deadline(deadline: Instant) -> Result<(), ExecutionError> {
+    if Instant::now() >= deadline {
+        return Err(Deadline);
+    }
+    Ok(())
+}
+
 pub struct TriggeredRuntime {
     engine: Engine,
     compiler: Arc<Semaphore>,
-    loaded: Mutex<Vec<Loaded>>,
+    cache: Mutex<Cache>,
     admission: Admission,
 }
 
@@ -103,16 +151,22 @@ impl TriggeredRuntime {
         Ok(Self {
             engine: sandbox::engine()?,
             compiler: Arc::new(Semaphore::new(1)),
-            loaded: Mutex::default(),
+            cache: Mutex::new(Cache {
+                ready: Vec::new(),
+                images: Vec::new(),
+                worker_bytes: 256 << 20,
+                tenant_bytes: 128 << 20,
+            }),
             admission: Admission::default(),
         })
     }
 
     /// Only matching, successfully probed code can be addressed. A task cannot
     /// silently change versions, pool, interface label, capability list or limits.
-    fn lookup(&self, d: &Deployment) -> Result<InstancePre<Budget>, ExecutionError> {
-        let loaded = self.loaded.lock().unwrap();
-        let entry = loaded
+    fn lookup(&self, d: &Deployment) -> Result<Arc<Loaded>, ExecutionError> {
+        let cache = self.cache.lock().unwrap();
+        let entry = cache
+            .ready
             .iter()
             .find(|entry| {
                 entry.deployment.tenant == d.tenant && entry.deployment.task_id == d.task_id
@@ -121,7 +175,7 @@ impl TriggeredRuntime {
         if entry.deployment != *d {
             return Err(DeploymentMismatch);
         }
-        Ok(entry.pre.clone())
+        Ok(Arc::clone(entry))
     }
 
     pub fn ready(&self, d: &Deployment) -> Result<(), ExecutionError> {
@@ -130,24 +184,30 @@ impl TriggeredRuntime {
     }
 
     pub fn unload(&self, d: &Deployment) -> bool {
-        let mut loaded = self.loaded.lock().unwrap();
-        let Some(index) = loaded.iter().position(|entry| entry.deployment == *d) else {
+        let mut cache = self.cache.lock().unwrap();
+        let Some(index) = cache.ready.iter().position(|entry| entry.deployment == *d) else {
             return false;
         };
-        loaded.swap_remove(index);
+        cache.ready.swap_remove(index);
         true
     }
 
     /// Verify every supplied artifact, including repeat loads. Do not publish
     /// readiness until a bounded instantiation under the final policy succeeds.
     pub async fn load(&self, d: &Deployment, bytes: Vec<u8>) -> Result<(), ExecutionError> {
-        timeout(Duration::from_secs(30), self.prepare(d, bytes))
+        let deadline = Instant::now() + Duration::from_secs(30);
+        timeout_at(deadline, self.prepare(d, bytes, deadline))
             .await
             .unwrap_or(Err(Deadline))
             .inspect_err(|err| tracing::warn!(code = err.code(), "triggered load failed"))
     }
 
-    async fn prepare(&self, d: &Deployment, bytes: Vec<u8>) -> Result<(), ExecutionError> {
+    async fn prepare(
+        &self,
+        d: &Deployment,
+        bytes: Vec<u8>,
+        load_deadline: Instant,
+    ) -> Result<(), ExecutionError> {
         d.validate()?;
         if bytes.len() > 16 << 20 {
             return Err(ResourceLimit);
@@ -159,51 +219,43 @@ impl TriggeredRuntime {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Busy)?;
-        let cached = self.lookup(d);
+        let cached = self.lookup(d).map(|_| ());
         let engine = self.engine.clone();
         let f = d.function.clone();
-        let (pre, _compiler) = tokio::task::spawn_blocking(move || {
+        let compiled = tokio::task::spawn_blocking(move || {
             sandbox::verify_digest(&f, &bytes)?;
             let pre = match cached {
-                Ok(pre) => pre,
-                Err(MissingCode) => sandbox::compile(&engine, &f, &bytes)?,
+                Ok(()) => None,
+                Err(MissingCode) => Some(sandbox::compile(&engine, &f, &bytes)?),
                 Err(e) => return Err(e),
             };
             Ok((pre, compiler))
         })
-        .await
-        .map_err(|_| InvalidComponent)??;
-        match self.lookup(d) {
-            Ok(_) => return Ok(()),
-            Err(MissingCode) => {}
-            Err(e) => return Err(e),
-        }
+        .await;
+        check_deadline(load_deadline)?;
+        let (pre, _compiler) = compiled.map_err(|_| InvalidComponent)??;
+        let Some(pre) = pre else {
+            // Don't resurrect a binding unloaded while verifying a repeat load.
+            let ready = self.lookup(d);
+            check_deadline(load_deadline)?;
+            return ready.map(|_| ());
+        };
+        let deadline = load_deadline
+            .min(Instant::now() + Duration::from_millis(d.function.limits.deadline_ms));
+        let (permit, _cancel) = self.admission.register(d, "", 0)?;
+        let result = timeout_at(deadline, async {
+            permit.enter().await;
+            check_deadline(deadline)?;
+            sandbox::execute(&pre, &d.function, None).await
+        })
+        .await;
+        check_deadline(deadline)?;
+        result.map_err(|_| Deadline)??;
         let entry = Loaded {
             deployment: d.clone(),
             pre,
         };
-        let (permit, _cancel) = self.admission.register(d, "", 0)?;
-        timeout(
-            Duration::from_millis(d.function.limits.deadline_ms),
-            async {
-                permit.enter().await;
-                sandbox::execute(&entry.pre, &d.function, None).await
-            },
-        )
-        .await
-        .map_err(|_| Deadline)??;
-
-        let mut loaded = self.loaded.lock().unwrap();
-        let tenant = loaded.iter().filter(|e| e.deployment.tenant == d.tenant);
-        if loaded.len() >= 64
-            || tenant.clone().count() >= 16
-            || loaded.iter().map(Loaded::size).sum::<usize>() + entry.size() > 256 << 20
-            || tenant.map(Loaded::size).sum::<usize>() + entry.size() > 128 << 20
-        {
-            return Err(Busy);
-        }
-        loaded.push(entry);
-        Ok(())
+        self.cache.lock().unwrap().publish(entry, deadline)
     }
 
     /// The budget includes queue time. Arguments are the ordered JSON array of
@@ -237,10 +289,8 @@ impl TriggeredRuntime {
             return Err(InputLimit);
         }
         let deadline = start + budget.min(Duration::from_millis(limits.deadline_ms));
-        if Instant::now() >= deadline {
-            return Err(Deadline);
-        }
-        let (permit, mut cancel) = self.admission.register(d, id, arguments.len())?;
+        check_deadline(deadline)?;
+        let (permit, mut cancel) = self.admission.register(d, id, arguments.capacity())?;
         let result = tokio::select! {
             biased;
             _ = &mut cancel => return Err(Cancelled),
@@ -248,12 +298,11 @@ impl TriggeredRuntime {
             result = async {
                 permit.enter().await;
                 // A queued call must recheck availability after any cache loss.
-                let pre = self.lookup(d)?;
+                check_deadline(deadline)?;
+                let entry = self.lookup(d)?;
                 let args = d.function.arguments(&arguments)?;
-                if Instant::now() >= deadline {
-                    return Err(Deadline);
-                }
-                sandbox::execute(&pre, &d.function, Some(args)).await
+                check_deadline(deadline)?;
+                sandbox::execute(&entry.pre, &d.function, Some(args)).await
             } => result,
         };
         // Account for a signal or deadline during the final synchronous poll.
@@ -261,9 +310,7 @@ impl TriggeredRuntime {
         if cancel.try_recv().is_ok() {
             return Err(Cancelled);
         }
-        if Instant::now() >= deadline {
-            return Err(Deadline);
-        }
+        check_deadline(deadline)?;
         result
     }
 

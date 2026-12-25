@@ -6,7 +6,7 @@ use super::profile::TIMER;
 use super::{FunctionVersion, Limits};
 use ring::digest::{SHA256, digest};
 use std::time::Duration;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep_until};
 use wasmtime::component::{Component, InstancePre, Linker, Val, types::ComponentItem};
 use wasmtime::{Config, Engine, ResourceLimiter, Store};
 
@@ -100,11 +100,17 @@ pub(super) fn compile(
         linker
             .root()
             .func_wrap_async(TIMER, |store, (ms,): (u32,)| {
-                let limit = Duration::from_millis(store.data().limits.host_call_ms);
+                let start = Instant::now();
+                let deadline = start + Duration::from_millis(store.data().limits.host_call_ms);
+                let wake = start + Duration::from_millis(ms.into());
                 Box::new(async move {
-                    timeout(limit, sleep(Duration::from_millis(ms.into())))
-                        .await
-                        .map_err(|_| wasmtime::Error::new(HostTimeout))
+                    // A late poll can find both the requested delay and its cutoff
+                    // elapsed. Never let the delay win just because it was polled first.
+                    sleep_until(wake.min(deadline)).await;
+                    if Instant::now() >= deadline {
+                        return Err(wasmtime::Error::new(HostTimeout));
+                    }
+                    Ok(())
                 })
             })
             .map_err(|_| Denied)?;

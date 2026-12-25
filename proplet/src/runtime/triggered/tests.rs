@@ -95,9 +95,9 @@ async fn checked_reference_export_and_exact_cache_identity() {
         rt.invoke(&d, "two", BUDGET, spin()).await.unwrap(),
         b"false"
     );
-    let image = rt.lookup(&d).unwrap().component().image_range();
+    let image = rt.lookup(&d).unwrap().pre.component().image_range();
     rt.load(&d, bytes.clone()).await.unwrap();
-    assert_eq!(rt.lookup(&d).unwrap().component().image_range(), image);
+    assert_eq!(rt.lookup(&d).unwrap().pre.component().image_range(), image);
     let mut changed = d.clone();
     changed.function.limits.deadline_ms += 1;
     assert_eq!(
@@ -127,7 +127,7 @@ async fn deadline_interrupts_compute_without_blocking_another_store() {
     let rt = TriggeredRuntime::new().unwrap();
     let (d, bytes) = looping();
     rt.load(&d, bytes).await.unwrap();
-    let image = rt.lookup(&d).unwrap().component().image_range();
+    let image = rt.lookup(&d).unwrap().pre.component().image_range();
     let start = Instant::now();
     let (expensive, healthy) = tokio::join!(
         biased;
@@ -150,7 +150,7 @@ async fn deadline_interrupts_compute_without_blocking_another_store() {
         rt.invoke(&d, "fresh", BUDGET, ARGS.to_vec()).await.unwrap(),
         b"true"
     );
-    assert_eq!(rt.lookup(&d).unwrap().component().image_range(), image);
+    assert_eq!(rt.lookup(&d).unwrap().pre.component().image_range(), image);
     assert_eq!(rt.admission.counts(), (0, 0));
 }
 
@@ -482,5 +482,149 @@ async fn worker_and_tenant_memory_reservations_span_deployments() {
     assert_eq!(tenant_wait.await, Err(MissingCode));
     assert_eq!(worker_wait.await.unwrap(), b"true");
     drop(second);
+    assert_eq!(rt.admission.counts(), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_host_poll_cannot_turn_a_timeout_into_success() {
+    let rt = TriggeredRuntime::new().unwrap();
+    let (mut d, bytes) = timer();
+    for host_call_ms in [5, 20] {
+        d.function.limits.host_call_ms = host_call_ms;
+        rt.load(&d, bytes.clone()).await.unwrap();
+        // The guest requests 10 ms. Resume only after both timers are due,
+        // still well before the attempt deadline.
+        let mut call = Box::pin(rt.invoke(&d, "late", BUDGET, ARGS.to_vec()));
+        assert!(poll!(&mut call).is_pending());
+        tokio::time::advance(Duration::from_millis(30)).await;
+        assert_eq!(call.await, Err(HostTimeout));
+        assert_eq!(rt.admission.counts(), (0, 0));
+        assert!(rt.unload(&d));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_probe_cannot_publish_after_profile_or_load_deadline() {
+    let rt = TriggeredRuntime::new().unwrap();
+    let (occupied, bytes) = deployment(EVALUATE);
+    let mut candidate = occupied.clone();
+    candidate.task_id = "new-task".into();
+    // Exercise both the profile timeout and the independent 30 s load cap.
+    for (deadline_ms, elapsed_ms) in [(100, 110), (60_000, 30_010)] {
+        candidate.function.limits.deadline_ms = deadline_ms;
+        let mut slots: Vec<_> = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|id| rt.admission.register(&occupied, id, 0).unwrap())
+            .collect();
+        let mut load = Box::pin(rt.load(&candidate, bytes.clone()));
+        while rt.admission.counts() != (4, 1) {
+            assert!(poll!(&mut load).is_pending());
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_millis(elapsed_ms)).await;
+        drop(slots.pop());
+        assert_eq!(load.await, Err(Deadline));
+        assert_eq!(rt.ready(&candidate), Err(MissingCode));
+        drop(slots);
+        assert_eq!(rt.admission.counts(), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn argument_entries_require_objects_and_string_type_names() {
+    let rt = TriggeredRuntime::new().unwrap();
+    let (d, bytes) = deployment(EVALUATE);
+    rt.load(&d, bytes).await.unwrap();
+    for invalid in [
+        r#"[["reading","f64",97],["limit","f64",90]]"#,
+        r#"[{"name":"reading","type":{"f64":null},"value":97},{"name":"limit","type":"f64","value":90}]"#,
+        r#"[{"name":"reading","type":"f64","value":97},["limit","f64",90]]"#,
+        r#"[{"name":"reading","type":"f64","value":97,"value":0},{"name":"limit","type":"f64","value":90}]"#,
+    ] {
+        assert_eq!(
+            rt.invoke(&d, "bad-shape", BUDGET, invalid.as_bytes().to_vec())
+                .await,
+            Err(InvalidInput)
+        );
+    }
+    assert_eq!(rt.admission.counts(), (0, 0));
+}
+
+#[tokio::test]
+async fn spare_input_capacity_is_charged_while_queued_and_running() {
+    let rt = TriggeredRuntime::new().unwrap();
+    let (d, bytes) = deployment(EVALUATE);
+    let mut large = d.clone();
+    large.task_id = "large-task".into();
+    large.function.limits.memory_bytes = 250 << 20;
+    rt.load(&d, bytes.clone()).await.unwrap();
+    rt.load(&large, bytes).await.unwrap();
+    let padded = || {
+        let mut v = Vec::with_capacity(8 << 20);
+        v.extend_from_slice(ARGS);
+        v
+    };
+    // The small JSON body fits. Its allocation plus the store would exceed 256 MiB.
+    assert_eq!(
+        rt.invoke(&large, "big", BUDGET, padded()).await,
+        Err(MemoryLimit)
+    );
+    assert_eq!(
+        rt.invoke(&large, "compact", BUDGET, ARGS.to_vec())
+            .await
+            .unwrap(),
+        b"true"
+    );
+
+    let held = rt.admission.register(&large, "held", 0).unwrap();
+    let mut first = Box::pin(rt.invoke(&d, "first", BUDGET, padded()));
+    let mut second = Box::pin(rt.invoke(&d, "second", BUDGET, padded()));
+    assert!(poll!(&mut first).is_pending());
+    assert!(poll!(&mut second).is_pending());
+    assert_eq!(rt.admission.counts(), (1, 2));
+    // Two 8 MiB allocations consume the full tenant queue allowance.
+    assert_eq!(
+        rt.invoke(&d, "third", BUDGET, ARGS.to_vec()).await,
+        Err(Busy)
+    );
+    drop(held);
+    assert_eq!(first.await.unwrap(), b"true");
+    assert_eq!(second.await.unwrap(), b"true");
+    assert_eq!(rt.admission.counts(), (0, 0));
+}
+
+#[tokio::test]
+async fn unloaded_image_remains_charged_until_its_last_invocation_drops() {
+    let rt = TriggeredRuntime::new().unwrap();
+    let (a, bytes) = looping();
+    rt.load(&a, bytes.clone()).await.unwrap();
+    // Test with the real image size instead of constructing huge components.
+    {
+        let mut cache = rt.cache.lock().unwrap();
+        let size = cache.ready[0].size();
+        assert!(size > 0);
+        cache.tenant_bytes = size;
+        cache.worker_bytes = 2 * size;
+    }
+    let mut first = Box::pin(rt.invoke(&a, "first", BUDGET, spin()));
+    let mut last = Box::pin(rt.invoke(&a, "last", BUDGET, spin()));
+    assert!(poll!(&mut first).is_pending());
+    assert!(poll!(&mut last).is_pending());
+    assert!(rt.unload(&a));
+    assert_eq!(rt.ready(&a), Err(MissingCode));
+    drop(first);
+    // The old image still consumes A's quota, but only once across calls.
+    assert_eq!(rt.load(&a, bytes.clone()).await, Err(Busy));
+    let mut b = a.clone();
+    b.tenant = "b".into();
+    rt.load(&b, bytes.clone()).await.unwrap();
+    let mut c = a.clone();
+    c.tenant = "c".into();
+    assert_eq!(rt.load(&c, bytes.clone()).await, Err(Busy));
+    assert!(rt.cancel(&a, "last"));
+    assert_eq!(last.await, Err(Cancelled));
+    // Replacing A now fits both limits exactly.
+    rt.load(&a, bytes).await.unwrap();
+    assert!(rt.ready(&a).is_ok() && rt.ready(&b).is_ok());
     assert_eq!(rt.admission.counts(), (0, 0));
 }

@@ -1,7 +1,9 @@
 //! The reviewed subset of pkg/execution.FunctionVersion. No defaults for grants or limits.
 
 use super::ExecutionError::{self, *};
-use serde::de::{self, SeqAccess, Visitor};
+use serde::de::{
+    self, DeserializeSeed, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 use wasmtime::component::{Type, Val};
@@ -42,11 +44,25 @@ pub struct Parameter {
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase", try_from = "String")]
 pub enum ValueType {
     F64,
     Bool,
     String,
+}
+
+// Derived enum deserialization would also accept tags such as {"f64":null}.
+impl TryFrom<String> for ValueType {
+    type Error = &'static str;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        match name.as_str() {
+            "f64" => Ok(Self::F64),
+            "bool" => Ok(Self::Bool),
+            "string" => Ok(Self::String),
+            _ => Err("unknown scalar type"),
+        }
+    }
 }
 
 impl ValueType {
@@ -133,6 +149,30 @@ struct Argument {
     value: Val,
 }
 
+// Require an object before delegating field, duplicate and unknown-key checks
+// to serde. deserialize_struct alone also accepts positional JSON arrays.
+struct ArgumentObject;
+
+impl<'de> DeserializeSeed<'de> for ArgumentObject {
+    type Value = Argument;
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Argument, D::Error> {
+        de.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ArgumentObject {
+    type Value = Argument;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an argument object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Argument, A::Error> {
+        Argument::deserialize(MapAccessDeserializer::new(map))
+    }
+}
+
 // Reject containers at their first token instead of allocating an arbitrary tree.
 fn scalar<'de, D: Deserializer<'de>>(de: D) -> Result<Val, D::Error> {
     struct Scalar;
@@ -169,7 +209,7 @@ impl<'de> Visitor<'de> for &FunctionVersion {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<Val>, A::Error> {
         let mut args = Vec::with_capacity(self.inputs.len());
         for p in &self.inputs {
-            let Some(arg) = seq.next_element::<Argument>()? else {
+            let Some(arg) = seq.next_element_seed(ArgumentObject)? else {
                 return Err(de::Error::custom("missing argument"));
             };
             let valid = match (&arg.value, p.ty) {

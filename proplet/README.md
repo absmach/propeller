@@ -28,12 +28,15 @@ event data and bound the envelope before deserializing it.
    The interface version is a reviewed label bound to the digest. A bare WIT
    function like `evaluate` carries no independent version to discover.
 2. Advertise readiness only after load succeeds. `ready(&deployment)` checks
-   the full cached binding. `unload(&deployment)` removes that exact binding.
+   the full cached binding. `unload(&deployment)` removes that exact binding
+   immediately. Running calls keep the image charged against both tenant
+   and worker limits until the last reference drops.
    A different profile for a loaded tenant/task pair fails closed. On cache
    loss, recover the pinned version and repeat the check before dispatch.
 3. Call `invoke(&deployment, attempt_id, remaining_budget, arguments).await`
-   with the ordered JSON array of `execution.Argument` objects. The byte limit
-   includes names, types and JSON syntax. Each invocation gets a new store,
+   with the ordered JSON array of `execution.Argument` objects. Each element
+   must have a string `name`, a string `type` and a scalar `value`. The byte
+   limit includes names, types and JSON syntax. Each invocation gets a new store,
    including fresh globals and memory, from the same compiled component.
    The return value is a bounded JSON scalar. Supported types are finite
    `f64`, `bool` and NUL-free `string`.
@@ -50,6 +53,8 @@ grants no imports. WASI, preopens, environment, network, HAL, USB and secret
 parameters are unavailable regardless of ordinary Proplet settings. Fuel
 yields make guest execution interruptible, including module start functions.
 Queue time counts toward the shorter of the remaining lease and `deadlineMs`.
+A late wakeup cannot extend a host call or publish expired readiness. The
+probe must finish within both its profile deadline and the overall load timeout.
 
 | Resource | Worker | Per tenant |
 | --- | ---: | ---: |
@@ -58,11 +63,13 @@ Queue time counts toward the shorter of the remaining lease and `deadlineMs`.
 | Queued input bytes | 32 MiB | 16 MiB |
 | Reserved store and payload bytes | 512 MiB | 256 MiB |
 | Cached deployments | 64 | 16 |
-| Cached compiled image bytes | 256 MiB | 128 MiB |
+| Live compiled image bytes | 256 MiB | 128 MiB |
 
-Each running slot reserves the manifest's linear memory, pointer-sized table
-entries, three input buffers and eight result buffers for JSON and string
-conversion. Growth is charged across all memories and tables in the store.
+The queue charges the full capacity of each input buffer, including unused
+space. Each running slot reserves the manifest's linear memory, pointer-sized
+table entries, the larger of input capacity and `inputBytes`, two additional
+input buffers and eight result buffers for JSON and string conversion.
+Growth is charged across all memories and tables in the store.
 The instance limit also caps memory and table counts. Overload returns
 `busy` once the queue fills. These are admission budgets for this runtime.
 Allow separate process headroom for Wasmtime, stacks, compilation and other

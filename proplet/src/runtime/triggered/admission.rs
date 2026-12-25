@@ -28,19 +28,23 @@ const TENANT: Capacity = Capacity {
 };
 
 impl Limits {
-    fn reservation(&self) -> usize {
-        // Linear memory, table slots, input plus decoding scratch and component
-        // string lifting/transcoding plus the encoded result.
-        self.memory_bytes.saturating_add(
-            self.table_elements * size_of::<usize>() + self.input_bytes * 3 + self.result_bytes * 8,
-        )
+    fn reservation(&self, input_capacity: usize) -> usize {
+        // The caller's Vec can retain more than inputBytes even when the payload
+        // fits. Reserve its whole allocation in addition to decoding scratch.
+        self.memory_bytes
+            .saturating_add(
+                self.table_elements * size_of::<usize>()
+                    + self.input_bytes * 2
+                    + self.result_bytes * 8,
+            )
+            .saturating_add(input_capacity.max(self.input_bytes))
     }
 }
 
 struct Slot {
     deployment: Deployment,
     id: String,
-    input: usize,
+    input_capacity: usize,
     running: bool,
     cancel: Option<oneshot::Sender<()>>,
 }
@@ -95,9 +99,12 @@ impl Slot {
         let mut tenant = TENANT;
         for slot in slots.iter().filter(|s| s.running == running).chain([self]) {
             let cost = if running {
-                slot.deployment.function.limits.reservation()
+                slot.deployment
+                    .function
+                    .limits
+                    .reservation(slot.input_capacity)
             } else {
-                slot.input
+                slot.input_capacity
             };
             if !worker.take(running, cost)
                 || (slot.deployment.tenant == self.deployment.tenant && !tenant.take(running, cost))
@@ -131,9 +138,9 @@ impl Admission {
         &'a self,
         deployment: &'a Deployment,
         id: &'a str,
-        input: usize,
+        input_capacity: usize,
     ) -> Result<(Permit<'a>, oneshot::Receiver<()>), ExecutionError> {
-        if deployment.function.limits.reservation() > TENANT.bytes {
+        if deployment.function.limits.reservation(input_capacity) > TENANT.bytes {
             return Err(MemoryLimit);
         }
         let mut slots = self.slots.lock().unwrap();
@@ -147,7 +154,7 @@ impl Admission {
         let mut slot = Slot {
             deployment: deployment.clone(),
             id: id.to_owned(),
-            input,
+            input_capacity,
             running: false,
             cancel: Some(tx),
         };
