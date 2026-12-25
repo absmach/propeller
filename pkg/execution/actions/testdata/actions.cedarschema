@@ -3,13 +3,13 @@ entity AppRule in [Tenant] {
 };
 entity Alarm in [Tenant] {
   tenant: Tenant, @revision version: Long, @unique businessKey: String,
-  rule: AppRule, observed: Long, reading: Long, actor: String, principal: String, eventId: String
+  rule: AppRule, observed: Long, reading: Long, actor: String, principal: String, @unique eventId: String
 };
 entity AlarmHistory in [Tenant] {
   tenant: Tenant, @revision version: Long, @unique businessKey: String, alarm: Alarm, kind: String
 };
 entity PendingDelivery in [Tenant] {
-  tenant: Tenant, @revision version: Long, @unique businessKey: String, alarm: Alarm, approved: Bool
+  tenant: Tenant, @unique businessKey: String, alarm: Alarm, approved: Bool
 };
 entity AppState in [Tenant] {
   tenant: Tenant, @revision version: Long, enabled: Bool, marker: String

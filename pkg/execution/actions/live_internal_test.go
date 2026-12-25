@@ -91,6 +91,7 @@ func TestLiveActions(t *testing.T) {
 	f.recovery(t, s)
 	f.updates(t, s)
 	f.registered(t)
+	f.reservationChecks(t)
 	f.ambiguous(t)
 	f.revocation(t, s)
 }
@@ -224,26 +225,52 @@ func (f *fixture) updates(t *testing.T, s *setup) {
 		Op: update, Model: "AppState", ID: f.State, RevisionField: "version",
 		When: map[string]jsontext.Value{"enabled": literal(true)}, Values: fields{"marker": {From: "businessKey"}},
 	})
-	c := s.pending(t, "revision")
+	// The first create collides with a different unique field while the
+	// fourth operation's expected_revision also goes stale.
+	c := s.pending(t, "mixed")
+	template.Writes[0].Values["eventId"] = mapping{Value: literal("lost")}
 	e := s.load(t)
-	beforeWrite(t, e, func() { f.change(t, "AppState", f.State, 1, map[string]any{"marker": "concurrent"}) })
+	beforeWrite(t, e, func() { f.change(t, "AppState", f.State, 1, map[string]any{"marker": "unrelated"}) })
+	require.ErrorIs(t, e.Apply(ctx, c), ErrConflict)
+	s.check(t, c, execution.Failed, execution.ActionFailed)
+	f.counts(t, 1)
+	template.Writes[0].Values["eventId"] = mapping{From: "eventId"}
+
+	c = s.pending(t, "revision")
+	e = s.load(t)
+	beforeWrite(t, e, func() { f.change(t, "AppState", f.State, 2, map[string]any{"marker": "concurrent"}) })
 	require.ErrorIs(t, e.Apply(ctx, c), ErrChanged)
 	run := s.check(t, c, execution.Retryable, execution.ActionPending)
 	f.counts(t, 1)
 	retry := s.claim(t, execution.Apply)
 	require.Equal(t, c.RunID, retry.RunID)
-	require.NoError(t, s.load(t).Apply(ctx, retry))
+	// PendingDelivery has no @revision. Its ID-only receipt must suffice
+	// even when the read path fails immediately after the commit.
+	e = s.load(t)
+	sent := false
+	e.client.Transport = transport(func(req *http.Request) (*http.Response, error) {
+		if sent {
+			require.NoError(t, req.Body.Close())
+
+			return nil, io.ErrUnexpectedEOF
+		}
+		sent = req.URL.Path == "/app/write"
+
+		return http.DefaultTransport.RoundTrip(req)
+	})
+	require.NoError(t, e.Apply(ctx, retry))
+	require.True(t, sent)
 	done := s.check(t, retry, execution.Succeeded, execution.ActionConfirmed)
 	require.Equal(t, run.Action.Key, done.Action.Key)
 	f.counts(t, 2)
 	c = s.pending(t, "guard-failed")
 	e = s.load(t)
-	beforeWrite(t, e, func() { f.change(t, "AppState", f.State, 3, map[string]any{"enabled": false}) })
+	beforeWrite(t, e, func() { f.change(t, "AppState", f.State, 4, map[string]any{"enabled": false}) })
 	require.ErrorIs(t, e.Apply(ctx, c), ErrRejected)
 	s.check(t, c, execution.Failed, execution.ActionFailed)
 	f.counts(t, 2)
 	template.Writes = template.Writes[:3]
-	t.Log("PASS expected_revision rollback, fresh claim with stable key, recomputed predicate refuses disabled state")
+	t.Log("PASS unrelated unique conflict with concurrent change, expected_revision rollback, ID-only create, guarded retry and refusal")
 }
 
 func (f *fixture) revocation(t *testing.T, s *setup) {
@@ -259,13 +286,17 @@ func (f *fixture) revocation(t *testing.T, s *setup) {
 	require.NoError(t, os.Rename(filepath.Join(f.dir, "rotated-writer"), filepath.Join(f.dir, "writer")))
 	f.counts(t, 2)
 	c = s.pending(t, "revoked-principal")
-	f.revoke(t, "revokeAccessToken(credentialId:$id)", string(readFile(t, filepath.Join(f.dir, "runner-credential"))))
-	require.ErrorIs(t, s.load(t).Apply(ctx, c), authz.ErrUnauthorized)
-	s.check(t, c, execution.Failed, execution.ActionFailed)
+	e = s.load(t)
+	e.store = changeAtReservation{Store: s.store, change: func() {
+		f.revoke(t, "revokeAccessToken(credentialId:$id)", string(readFile(t, filepath.Join(f.dir, "runner-credential"))))
+	}}
+	require.ErrorIs(t, e.Apply(ctx, c), authz.ErrUnauthorized)
+	require.Equal(t, "refused", s.check(t, c, execution.Failed, execution.ActionFailed).Reason)
 	require.NoError(t, os.Rename(filepath.Join(f.dir, "rotated-runner"), filepath.Join(f.dir, "runner")))
 	f.counts(t, 2)
-	t.Log("PASS writer revoked at transport boundary, principal revoked after computation, scoped rotation")
+	t.Log("PASS writer revoked at transport boundary, principal revoked at reservation, scoped rotation")
 	c = s.pending(t, "disabled")
+	e = s.load(t)
 	beforeWrite(t, e, func() { f.change(t, "AppRule", f.Rule, 1, map[string]any{"enabled": false}) })
 	require.ErrorIs(t, e.Apply(ctx, c), execution.ErrUnapproved)
 	s.check(t, c, execution.Failed, execution.ActionFailed)
@@ -287,17 +318,19 @@ func (f *fixture) revocation(t *testing.T, s *setup) {
 	require.ErrorIs(t, s.load(t).Apply(ctx, c), execution.ErrUnapproved)
 	f.counts(t, 2)
 	c = s.pending(t, "revoked-actor")
-	f.revoke(t, "disableEntity(id:$id){status}", s.actor)
 	e = s.load(t)
+	e.store = changeAtReservation{Store: s.store, change: func() {
+		f.revoke(t, "disableEntity(id:$id){status}", s.actor)
+	}}
 	e.client.Transport = transport(func(*http.Request) (*http.Response, error) {
 		t.Fatal("unauthorized application request")
 
 		return nil, context.Canceled
 	})
 	require.ErrorIs(t, e.Apply(ctx, c), execution.ErrUnapproved)
-	s.check(t, c, execution.Failed, execution.ActionFailed)
+	require.Equal(t, "refused", s.check(t, c, execution.Failed, execution.ActionFailed).Reason)
 	f.counts(t, 2)
-	t.Log("PASS Cedar disable between recheck and write, stale rule after re-enable, revoked actor")
+	t.Log("PASS Cedar disable between recheck and write, stale rule after re-enable, actor revoked at reservation")
 }
 
 type delivery struct {
@@ -318,18 +351,23 @@ func (d *delivery) Lookup(_ context.Context, e Effect) execution.Delivery {
 	return d.outcome
 }
 
-func (f *fixture) registered(t *testing.T) {
-	t.Helper()
-	ctx := t.Context()
-	s := f.setup(t)
+func (s *setup) registration(d *delivery) Registration {
 	s.config.Policies = nil
 	target := &s.config.Templates[0]
 	target.VersionPolicy = pinned
 	target.Writes = nil
 	target.Destination = "example"
 	target.Payload = fields{"value": {From: "argument.reading"}}
+
+	return Registration{Name: "example", Adapter: d}
+}
+
+func (f *fixture) registered(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
+	s := f.setup(t)
 	d := &delivery{outcome: execution.Unknown}
-	r := Registration{Name: "example", Adapter: d}
+	r := s.registration(d)
 	c := s.pending(t, "delivery")
 	e := s.load(t, r)
 	require.ErrorIs(t, e.Apply(ctx, c), ErrUnknown)
@@ -337,7 +375,7 @@ func (f *fixture) registered(t *testing.T) {
 	require.Len(t, d.sent, 1)
 	require.Equal(t, map[string]jsontext.Value{"value": literal(97)}, d.sent[0].Fields)
 	require.Equal(t, c.Token, d.sent[0].Token)
-	require.Equal(t, BusinessKey(s.input("delivery"), s.TriggerID, target.OutputID), d.sent[0].Key)
+	require.Equal(t, BusinessKey(s.input("delivery"), s.TriggerID, s.Actions[0].OutputID), d.sent[0].Key)
 	d.outcome = execution.Confirmed
 	_, err := s.load(t, r).Scan(ctx, s.Tenant, nil, 2)
 	require.NoError(t, err)
@@ -406,4 +444,65 @@ func (f *fixture) ambiguous(t *testing.T) {
 	require.Nil(t, next)
 	f.counts(t, 2)
 	t.Log("PASS malformed, oversized, redirect and gateway replies remain uncertain, absent rows never authorize replay")
+}
+
+type changeAtReservation struct {
+	execution.Store
+
+	change func()
+}
+
+func (s changeAtReservation) BeginAction(ctx context.Context, tok execution.Token, key uuid.UUID) error {
+	s.change()
+
+	return s.Store.BeginAction(ctx, tok, key)
+}
+
+// Change a grant or credential only after the first authorization succeeded.
+// Both delivery paths must refuse stale permission and preserve an unsent
+// retry only when current authority is temporarily unavailable.
+func (f *fixture) reservationChecks(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
+	for _, path := range []string{"atom", "registered"} {
+		s := f.setup(t)
+		d := &delivery{}
+		var extra []Registration
+		if path == "registered" {
+			extra = append(extra, s.registration(d))
+		}
+		e := s.load(t, extra...)
+		e.client.Transport = transport(func(*http.Request) (*http.Response, error) {
+			t.Fatal("unauthorized Atom request")
+
+			return nil, context.Canceled
+		})
+		c := s.pending(t, path+"-catalog")
+		grants := s.Actions
+		e.store = changeAtReservation{Store: s.store, change: func() { s.Actions = nil }}
+		require.ErrorIs(t, e.Apply(ctx, c), execution.ErrUnapproved)
+		require.Equal(t, "refused", s.check(t, c, execution.Failed, execution.ActionFailed).Reason)
+		s.Actions = grants
+
+		writer := filepath.Join(f.dir, "writer")
+		token := readFile(t, writer)
+		c = s.pending(t, path+"-identity")
+		e.store = changeAtReservation{Store: s.store, change: func() {
+			require.NoError(t, os.WriteFile(writer, readFile(t, filepath.Join(f.dir, "runner")), 0o600))
+		}}
+		require.ErrorIs(t, e.Apply(ctx, c), execution.ErrUnapproved)
+		require.Equal(t, "refused", s.check(t, c, execution.Failed, execution.ActionFailed).Reason)
+		require.NoError(t, os.WriteFile(writer, token, 0o600))
+
+		c = s.pending(t, path+"-outage")
+		e.store = changeAtReservation{Store: s.store, change: func() {
+			require.NoError(t, os.Remove(writer))
+		}}
+		require.ErrorIs(t, e.Apply(ctx, c), authz.ErrUnavailable)
+		require.Equal(t, "not_sent", s.check(t, c, execution.Retryable, execution.ActionPending).Reason)
+		require.NoError(t, os.WriteFile(writer, token, 0o600))
+		require.Empty(t, d.sent)
+		require.Empty(t, d.reads)
+	}
+	t.Log("PASS post-reservation catalog, writer identity and temporary outage checks for Atom and registered deliveries")
 }

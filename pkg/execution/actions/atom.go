@@ -9,6 +9,8 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/absmach/propeller/pkg/execution"
 	"github.com/absmach/propeller/pkg/execution/authz"
@@ -55,25 +57,61 @@ func (r row) matches(values map[string]jsontext.Value) bool {
 	return true
 }
 
-func (e *Executor) call(ctx context.Context, access authz.Access, path string, data []byte, result any) int {
+type revisionConflict struct {
+	index    int
+	revision int64
+}
+
+// Pinned Atom reports a revision only for a moved record. Grouped errors
+// identify the zero-based operation in a "write N: " prefix. Keep only the
+// structured revision and index. Never log or return the response text.
+func movedRecord(body io.Reader) *revisionConflict {
+	const maxConflict = 4096
+	var problem struct {
+		Code     string `json:"code"`
+		Message  string `json:"error"`
+		Revision int64  `json:"revision"`
+	}
+	data, err := io.ReadAll(io.LimitReader(body, maxConflict+1))
+	if err != nil || len(data) > maxConflict || json.Unmarshal(data, &problem) != nil ||
+		problem.Code != "CONFLICT" || problem.Revision < 1 {
+		return nil
+	}
+	s, ok := strings.CutPrefix(problem.Message, "write ")
+	if !ok {
+		return nil
+	}
+	at, message, ok := strings.Cut(s, ": ")
+	index, err := strconv.Atoi(at)
+	if !ok || message == "" || err != nil || index < 0 || index >= maxGroup || strconv.Itoa(index) != at {
+		return nil
+	}
+
+	return &revisionConflict{index: index, revision: problem.Revision}
+}
+
+func (e *Executor) call(ctx context.Context, access authz.Access, path string, data []byte, result any) (int, *revisionConflict) {
 	req, err := access.Request(ctx, path, bytes.NewReader(data))
 	if err != nil {
-		return http.StatusForbidden
+		return http.StatusForbidden, nil
 	}
 	resp, err := e.client.Do(req)
 	if err != nil {
-		return 0
+		return 0, nil
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusConflict {
+		return resp.StatusCode, movedRecord(resp.Body)
+	}
 	if resp.StatusCode != http.StatusOK {
-		return resp.StatusCode
+		return resp.StatusCode, nil
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil || len(b) > maxBody || json.Unmarshal(b, result) != nil {
-		return 0
+		return 0, nil
 	}
 
-	return http.StatusOK
+	return http.StatusOK, nil
 }
 
 func (e *Executor) read(ctx context.Context, w execution.Work, path string, query map[string]any, result any) error {
@@ -82,7 +120,8 @@ func (e *Executor) read(ctx context.Context, w execution.Work, path string, quer
 		return err
 	}
 	query["tenant_id"] = w.Tenant
-	switch e.call(ctx, access, path, literal(query), result) {
+	status, _ := e.call(ctx, access, path, literal(query), result)
+	switch status {
 	case http.StatusOK:
 		return nil
 	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
@@ -160,45 +199,45 @@ func (e *Executor) verify(ctx context.Context, p *plan) error {
 
 // Observe every guarded update and recompute its eligibility, even after
 // a known rollback. The revision never comes from a worker or event.
-func (e *Executor) observe(ctx context.Context, p *plan) (bool, error) {
-	changed := false
+func (e *Executor) observe(ctx context.Context, p *plan) error {
 	for i, op := range p.Writes {
 		if op.Op != update {
 			continue
 		}
 		r, err := e.record(ctx, p, op)
 		if err != nil {
-			return false, err
+			return err
 		}
 		var revision int64
 		if !r.matches(op.When) || json.Unmarshal(r[op.RevisionField], &revision) != nil || revision < 1 || revision == math.MaxInt64 {
-			return false, ErrRejected
+			return ErrRejected
 		}
-		prior := p.writes[i].ExpectedRevision
-		changed = changed || (prior != 0 && prior != revision)
 		p.writes[i].ExpectedRevision = revision
 	}
 
-	return changed, nil
+	return nil
 }
 
-func (e *Executor) conflict(ctx context.Context, p *plan) (execution.Delivery, error) {
+func (e *Executor) conflict(ctx context.Context, p *plan, moved *revisionConflict) (execution.Delivery, error) {
 	err := e.verify(ctx, p)
 	switch {
 	case err == nil:
 		return execution.Confirmed, nil
 	case errors.Is(err, errMissing):
-		changed, err := e.observe(ctx, p)
-		if err != nil {
+		// A concurrent change elsewhere in the group cannot turn an
+		// unrelated conflict into a retry. Require evidence for this update.
+		if moved == nil || moved.index >= len(p.writes) || p.writes[moved.index].Op != update ||
+			moved.revision <= p.writes[moved.index].ExpectedRevision {
+			return execution.Refused, ErrConflict
+		}
+		if err := e.observe(ctx, p); err != nil {
 			return execution.Refused, err
 		}
-		if changed {
-			// The 409 rolled the entire transaction back. Only a fresh
-			// claim may re-evaluate and submit against a new revision.
-			return execution.NotSent, ErrChanged
+		if p.writes[moved.index].ExpectedRevision < moved.revision {
+			return execution.Refused, ErrConflict
 		}
 
-		return execution.Refused, ErrConflict
+		return execution.NotSent, ErrChanged
 	case errors.Is(err, authz.ErrUnavailable):
 		return execution.Unknown, ErrUnknown
 	default:
@@ -206,21 +245,37 @@ func (e *Executor) conflict(ctx context.Context, p *plan) (execution.Delivery, e
 	}
 }
 
+type receipt struct {
+	ID       string         `json:"id"`
+	Revision jsontext.Value `json:"revision"`
+}
+
+func (r receipt) confirms(op write) bool {
+	if !validID(r.ID) || (op.Op == update && r.ID != op.ID) {
+		return false
+	}
+	// A create without @revision returns just an ID. Never accept a
+	// malformed explicit revision or an ID alone for a guarded update.
+	if op.Op == create && r.Revision == nil {
+		return true
+	}
+	var revision int64
+
+	return json.Unmarshal(r.Revision, &revision) == nil && revision == op.ExpectedRevision+1
+}
+
 func (e *Executor) send(ctx context.Context, p *plan, access authz.Access, body []byte) (execution.Delivery, error) {
 	var reply struct {
-		Items []struct {
-			ID       string `json:"id"`
-			Revision int64  `json:"revision"`
-		} `json:"items"`
+		Items []receipt `json:"items"`
 	}
-	switch e.call(ctx, access, "/app/write", body, &reply) {
+	status, moved := e.call(ctx, access, "/app/write", body, &reply)
+	switch status {
 	case http.StatusOK:
 		if len(reply.Items) != len(p.writes) {
 			return execution.Unknown, ErrUnknown
 		}
 		for i, item := range reply.Items {
-			op := p.writes[i]
-			if !validID(item.ID) || (op.ID != "" && op.ID != item.ID) || item.Revision != op.ExpectedRevision+1 {
+			if !item.confirms(p.writes[i]) {
 				return execution.Unknown, ErrUnknown
 			}
 		}
@@ -231,7 +286,7 @@ func (e *Executor) send(ctx context.Context, p *plan, access authz.Access, body 
 	case http.StatusBadRequest, http.StatusUnprocessableEntity, http.StatusNotFound:
 		return execution.Refused, ErrRejected
 	case http.StatusConflict:
-		return e.conflict(ctx, p)
+		return e.conflict(ctx, p, moved)
 	default:
 		return execution.Unknown, ErrUnknown
 	}

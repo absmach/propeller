@@ -52,13 +52,9 @@ func (e *Executor) Apply(ctx context.Context, c execution.Claim) error {
 	if err != nil {
 		return e.fail(ctx, c, err)
 	}
-	// Finish slow permission checks while cancellation can still win. A
-	// checker outage before reservation must not look like an uncertain send.
-	access, err := e.authority.AuthorizeAction(bg, w.Run)
-	if err != nil {
-		return e.fail(ctx, c, err)
-	}
-	if err := e.review(ctx, p.snapshot); err != nil {
+	// Reject known failures while cancellation can still win. Do not carry
+	// this credential across a potentially blocking reservation.
+	if _, err := e.authority.AuthorizeAction(bg, w.Run); err != nil {
 		return e.fail(ctx, c, err)
 	}
 	// The store serializes this exact token and action key with cancellation,
@@ -70,7 +66,7 @@ func (e *Executor) Apply(ctx context.Context, c execution.Claim) error {
 
 		return err
 	}
-	outcome, cause := e.deliver(bg, c, p, access, body, duplicate)
+	outcome, cause := e.deliver(bg, c, p, body, duplicate)
 	if err := e.store.FinishAction(ctx, c.Token, w.Action.Key, outcome); err != nil {
 		// ReapExpired will fence a lost completion as uncertain.
 		return errors.Join(cause, err)
@@ -99,7 +95,7 @@ func (e *Executor) preflight(ctx context.Context, p *plan) (body []byte, duplica
 		if err := e.verify(ctx, p); !errors.Is(err, errMissing) {
 			return nil, err == nil, err
 		}
-		if _, err := e.observe(ctx, p); err != nil {
+		if err := e.observe(ctx, p); err != nil {
 			return nil, false, err
 		}
 	}
@@ -111,13 +107,22 @@ func (e *Executor) preflight(ctx context.Context, p *plan) (body []byte, duplica
 	return body, false, nil
 }
 
-func (e *Executor) deliver(ctx context.Context, c execution.Claim, p *plan, access authz.Access, body []byte, duplicate bool) (execution.Delivery, error) {
+func (e *Executor) deliver(ctx context.Context, c execution.Claim, p *plan, body []byte, duplicate bool) (execution.Delivery, error) {
 	status, err := e.registry.Status(ctx, p.Key)
 	if err != nil {
 		return execution.NotSent, err
 	}
 	if status.Lifecycle != execution.Active || (p.guard != nil && status.ActiveRevision != p.work.Revision) {
 		return execution.Refused, execution.ErrInactive
+	}
+	// Grants can change while BeginAction waits on the store. Check the
+	// current catalog, actor, runner and writer again for either destination.
+	if err := e.review(ctx, p.snapshot); err != nil {
+		return authorizationFailure(err)
+	}
+	access, err := e.authority.AuthorizeAction(ctx, p.work.Run)
+	if err != nil {
+		return authorizationFailure(err)
 	}
 	if duplicate {
 		return execution.Confirmed, nil
@@ -137,6 +142,15 @@ func (e *Executor) deliver(ctx context.Context, c execution.Claim, p *plan, acce
 	default:
 		return execution.Unknown, ErrUnknown
 	}
+}
+
+// Nothing has been submitted yet. Only an outage can safely defer the send.
+func authorizationFailure(err error) (execution.Delivery, error) {
+	if errors.Is(err, authz.ErrUnavailable) {
+		return execution.NotSent, err
+	}
+
+	return execution.Refused, err
 }
 
 // Reconcile looks up a potentially committed effect. It never sends, clears

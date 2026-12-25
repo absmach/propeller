@@ -95,7 +95,7 @@ def test(work, http, mqtt, secret, db):
     password = secrets.token_urlsafe(32)
     env = dict(PATH=os.environ["PATH"], HOME=str(work), ADMIN_SECRET=password, ATOM_APP_DIR=str(app),
                ATOM_APP_STRICT="true", ATOM_HTTP_RATE_LIMIT_GRAPHQL="5000", ATOM_HTTP_RATE_LIMIT_AUTH_ROUTES="5000",
-               ATOM_APP_WITHOUT="files", ATOM_BOOTSTRAP_FILE=str(app / "atom-bootstrap.yaml"),
+               ATOM_HTTP_RATE_LIMIT_ADMIN_ROUTES="5000", ATOM_APP_WITHOUT="files", ATOM_BOOTSTRAP_FILE=str(app / "atom-bootstrap.yaml"),
                ATOM_KEY_ENCRYPTION_KEY=base64.b64encode(os.urandom(32)).decode(),
                DATABASE_URL=base+"application", LISTEN_ADDR=f"127.0.0.1:{port}", GRPC_ADDR=f"127.0.0.1:{fixture.port()}",
                ATOM_GRPC_TLS_CERT_PATH="atom-grpc-server.crt", ATOM_GRPC_TLS_KEY_PATH="atom-grpc-server.key",

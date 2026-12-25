@@ -101,26 +101,36 @@ group, substituting a verified application state ID.
 
 The executor reads this tenant's record, tests every scalar predicate and
 submits its current `@revision` as `expected_revision`. A 409 first triggers
-duplicate verification. If the root is absent, the group rolled back and
-the revision changed, the executor reloads the predicate. Only a still
-eligible change may obtain a fresh, bounded retry from the store. A failed
-predicate or unrelated conflict is terminal. The next claim recomputes
-from the reviewed definition and fresh state.
+duplicate verification. If the root is absent, a bounded retry requires
+evidence that the specific guarded update went stale. Pinned Atom includes
+a newer numeric `revision` in the `CONFLICT` response for a moved record
+and identifies the zero-based operation with a `write N: ` prefix. The
+executor reads at most 4096 bytes of conflict evidence and discards the
+message. It reloads all predicates and checks that the affected row has
+reached at least the reported revision. A concurrent change to another
+row cannot justify retrying a uniqueness violation. Missing, malformed or
+unrecognized conflict evidence cannot authorize a retry. Revalidate the
+response format when upgrading Atom.
 
 ## Decision and recovery boundaries
 
 * The store fences cancellation, expiry, pause and concurrent reservations
   at `BeginAction`. Cancellation cannot undo a reserved send. The executor
-  rechecks lifecycle and current grants before submission. It opens a
-  tenant background context and calls `AuthorizeAction` for each send and
-  each evidence read. This checks the actor, principal and dedicated writer.
-  Atom evaluates the writer and Cedar policy on the grouped write itself.
-  Manager's database and Atom do not share a transaction. Any condition
-  that must remain true at commit needs an application-side guard.
+  discards the credential used before reservation. Once reserved, it
+  rechecks lifecycle, catalog approval, actor, execution principal and
+  dedicated writer before either Atom or registered delivery. A denial
+  records `refused`. A temporary authorization outage before submission
+  records `not_sent` and permits a bounded retry. Each evidence read also
+  requires fresh authorization.
+* Permissions may change after Manager's final check. Atom evaluates the
+  writer and Cedar policy on the grouped write itself. Manager's database
+  and Atom do not share a transaction. Any condition that must remain true
+  at commit needs an application-side guard.
 * All operations use one `POST /app/write`. A valid receipt must cover the
-  whole group. A denied operation rolls back the group. Denial ends the
-  attempt without an automatic retry. An authorization outage before a
-  send can use the store's bounded retry budget.
+  whole group. Creates may return only an ID for models without `@revision`.
+  If supplied, the create revision must be 1. Guarded updates must return
+  the target ID and exactly `expected_revision + 1`. A denied operation
+  rolls back the group and ends the attempt without automatic retry.
 * `BusinessKey` is lowercase hex SHA-256 of the compact JSON string array
   `["propeller-action-v1",tenant,source.type,source.binding,source.channel,eventID,triggerID,outputID]`.
   These inputs are durable before a send. The per-run action UUID fences
@@ -171,6 +181,9 @@ command creates its own cluster, separate databases and loopback services
 in a private temporary directory. It runs the Go test under the race
 detector with real scoped access and a synthetic worker reply. Faults
 include a denial on the last create, cancellation at reservation, revoked
-grants, a disabled or outdated rule, a foreign reference, stale updates,
-a discarded committed response, an unavailable read path and an independent
-writer using another execution ledger. It uses no live delivery providers.
+grants and a temporary credential outage at reservation, a disabled or
+outdated rule, a foreign reference, stale updates, a discarded committed
+response, an unavailable read path and an independent writer using another
+execution ledger. The fixture adds a second unique constraint on `eventId`
+to force an unrelated conflict and leaves `PendingDelivery` unversioned
+to test ID-only receipts. It uses no live delivery providers.
