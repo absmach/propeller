@@ -16,6 +16,7 @@ import (
 
 const (
 	active       = "active"
+	fieldName    = "field"
 	modelField   = "model"
 	tenantField  = "tenant_id"
 	channelModel = "PropellerChannel"
@@ -128,7 +129,7 @@ func (s *Session) EnsureChannel(ctx context.Context, tenant, deployment, name, e
 	var records page
 	input := fields{
 		tenantField: tenant, modelField: channelModel,
-		"filters": []fields{{"field": "deployment", "op": "eq", "value": deployment}},
+		"filters": []fields{{fieldName: "deployment", "op": "eq", "value": deployment}},
 	}
 	if err := s.gql(ctx, "appList", `query($i:JSON!){appList(input:$i)}`, fields{"i": input}, &records); err != nil {
 		return "", err
@@ -178,14 +179,18 @@ func (s *Session) Allowed(ctx context.Context, tenant, channel, entity, action s
 // SetParticipant changes the channel's set only if necessary, including
 // when a previous appMembers mutation committed but the reply was lost.
 func (s *Session) SetParticipant(ctx context.Context, tenant, channel, entity string, assigned bool) error {
-	allowed, err := s.Allowed(ctx, tenant, channel, entity, "publish")
+	member, err := s.participant(ctx, tenant, channel, entity)
 	if err != nil {
 		return err
 	}
-	if allowed != assigned {
-		input := fields{tenantField: tenant, modelField: channelModel, "id": channel, "field": "participants", "member": entity, "remove": !assigned}
-		if err := s.mutate(ctx, "appMembers", `mutation($i:JSON!){appMembers(input:$i)}`, fields{"i": input}); err != nil {
+	if member != assigned {
+		input := fields{tenantField: tenant, modelField: channelModel, "id": channel, fieldName: "participants", "member": entity, "remove": !assigned}
+		var changed record
+		if err := s.gql(ctx, "appMembers", `mutation($i:JSON!){appMembers(input:$i)}`, fields{"i": input}, &changed); err != nil {
 			return err
+		}
+		if changed.ID != channel {
+			return errors.New("unexpected channel membership response")
 		}
 	}
 	for _, action := range []string{"publish", "subscribe"} {
@@ -257,6 +262,38 @@ func (s *Session) SharedKey(ctx context.Context, entity, id string) (SharedKey, 
 
 func (s *Session) Revoke(ctx context.Context, entity, id string) error {
 	return s.mutate(ctx, "revokeCredential", `mutation($id:ID!,$cid:ID!){revokeCredential(entityId:$id,credentialId:$cid)}`, fields{"id": entity, "cid": id})
+}
+
+// Membership and permission are separate. A removed tenant role can hide a
+// still-present participant, which would regain access if the role returned.
+func (s *Session) participant(ctx context.Context, tenant, channel, entity string) (bool, error) {
+	input := fields{tenantField: tenant, modelField: channelModel, "id": channel, fieldName: "participants", "limit": 500}
+	var after string
+	for {
+		var result struct {
+			Items []record
+			Next  *string
+		}
+		if err := s.gql(ctx, "appListMembers", `query($i:JSON!){appListMembers(input:$i)}`, fields{"i": input}, &result); err != nil {
+			return false, err
+		}
+		if result.Items == nil {
+			return false, errors.New("missing channel participants")
+		}
+		for _, item := range result.Items {
+			if item.ID == entity {
+				return true, nil
+			}
+		}
+		if result.Next == nil {
+			return false, nil
+		}
+		if uuid.Validate(*result.Next) != nil || *result.Next <= after {
+			return false, errors.New("invalid member cursor")
+		}
+		after = *result.Next
+		input["after"] = after
+	}
 }
 
 func (s *Session) post(ctx context.Context, path string, payload, out any) error {

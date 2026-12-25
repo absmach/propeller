@@ -72,6 +72,7 @@ jobs:
       - name: Run integration test
         env:
           PROPELLER_CI_SKIP_BUILD: "1"
+          CI_TEST_MANAGER_ROTATION: "1"
         run: tools/ci/integration-test.sh
 
       - name: Dump propeller logs

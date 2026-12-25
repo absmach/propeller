@@ -14,6 +14,10 @@ config_dir="${PROPELLER_CONFIG_DIR:-./config.toml.d}"
 [[ $config_dir = *.d ]] || { echo "Expected a .d credential directory" >&2; exit 1; }
 inventory=${config_dir%.d}
 cli=("${CI_CLI:-./build/cli}" --atom-url "${CI_ATOM_URL:-http://localhost:8080}" provision -f "$inventory")
+if [[ ${1:-} = rotate-manager ]]; then
+    "${cli[@]}" rotate manager
+    exit 0
+fi
 "${cli[@]}" --without-proxy
 "${cli[@]}" add-proxy
 for component in manager proplet-1 proxy; do

@@ -36,7 +36,6 @@ CREATE TABLE "propeller_channel" (
   FOREIGN KEY ("tenant_id") REFERENCES "tenants" (id) ON DELETE CASCADE,
   UNIQUE ("tenant_id", id)
 );
-CREATE INDEX "propeller_channel_tenant_id_parent" ON "propeller_channel" ("tenant_id");
 
 CREATE TABLE "human" (
   id UUID PRIMARY KEY,

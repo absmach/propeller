@@ -329,6 +329,11 @@ log "Starting base services"
 make start-base
 wait_for_url "atom" "${ATOM_URL}/health/ready" 240
 
+log "Validating the optional X.509 listener with the deployed nginx modules"
+docker compose -f docker/compose.yaml --env-file docker/.env run --rm --no-deps \
+    -v "$REPO_ROOT/docker/nginx/nginx-x509.conf:/etc/nginx/nginx.conf.template:ro" \
+    --entrypoint /docker-entrypoint.d/entrypoint.sh nginx -t
+
 # ---------------------------------------------------------------------------
 # 3. Provision the V2 app and issue separate credentials for each service
 # ---------------------------------------------------------------------------
@@ -386,6 +391,18 @@ addition_task="$(wait_task "$addition_id")"
 assert_result "addition" "$EXPECTED_ADDITION" "$addition_task"
 assert_eq "addition ran on a proplet" "true" \
     "$(jq -r '(.proplet_id // "") != ""' <<<"$addition_task")"
+
+if [ "${CI_TEST_MANAGER_ROTATION:-0}" = 1 ]; then
+    log "Rotating the test Manager credential and verifying stored task recovery"
+    bash tools/ci/provision-v2.sh rotate-manager
+    docker compose -f docker/compose.propeller.yaml -f docker/compose.propeller.ci.yaml \
+        --env-file docker/.env up -d --force-recreate --no-deps manager
+    wait_for_url "manager" "${MANAGER_URL}/health" 180
+    wait_for_log_contains propeller-manager "Subscribe to MQTT topic completed successfully" \
+        "manager subscribed after rotation"
+    assert_result "restored addition" "$EXPECTED_ADDITION" "$(json "${MANAGER_URL}/tasks/${addition_id}")"
+    assert_log_clean propeller-manager
+fi
 
 log "Example: addition-wat (WAT module, base64 upload)"
 # Same example compiled from WebAssembly text, carried inline as base64 in the
@@ -448,6 +465,13 @@ fi
 # current container instance, so the messages from the tasks above are gone
 # once the proplet is recreated.
 # ---------------------------------------------------------------------------
+
+# Clear the live daemon assignment while the original worker is still
+# available. A persistent Manager would otherwise recover it on the new
+# in-process worker, which never hosted this daemon.
+json -f -X POST "${MANAGER_URL}/tasks/${http_server_id}/stop" >/dev/null
+wait_for_log_contains propeller-proplet "Stopping Host runtime app: task_id=${http_server_id}" \
+    "external worker received HTTP daemon stop"
 
 log "Checking service logs (external runtime phase)"
 # The manager's "successfully created proplet" line is not asserted: the

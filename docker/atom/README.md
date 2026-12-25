@@ -4,8 +4,8 @@ This project defines the control channel for a standalone deployment. Atom
 authenticates the operator and the service accounts. FluxMQ calls Atom over
 mutual TLS for MQTT login and topic authorization. PostgreSQL is required for
 the broker topic model at the pinned Atom revision. SQLite migrations support
-local policy tests. Proton 2.0.0-rc.1 generated the initial migration
-`0001_propeller` for both dialects. The standalone project omits Atom's
+local policy tests. Use Proton 2.0.0-rc.1 from the pinned Atom commit
+below for the initial migration `0001_propeller` in both dialects. The standalone project omits Atom's
 optional file service. Compose sets `ATOM_APP_WITHOUT=files` to match.
 
 ## Fresh deployment
@@ -112,6 +112,11 @@ FluxMQ validates the MQTT password independently. Give each account its own
 certificate and private key, and set `CRT_FILE_NAME` for each. Use a separate
 client CA from the broker callout CA outside the isolated demo.
 
+For HTTP and WebSocket broker access the optional listener requires a
+verified certificate with an entity UUID in the CN. The client must also
+supply its own broker credentials. Only the MQTT 3.1.1 listener compares
+the certificate identity with the MQTT username.
+
 ## Rotate, revoke and resume
 
 Authenticate as the operator again, then target one slot.
@@ -125,6 +130,10 @@ docker compose -f docker/compose.propeller.yaml --env-file docker/.env up -d --f
 
 Rotation installs the new file atomically then revokes the previous credential.
 Recreate the affected container because a bind mount can keep the old inode.
+The standalone Manager keeps its default Badger and SQLite paths on the
+project's named `propeller-manager-v2-data` volume. Preserve this volume on
+recreation. For custom paths, mount persistent storage before running the
+Manager. Back up any earlier container-only store before replacing it.
 Revocation removes the credential, channel assignment and runtime file.
 Terminate existing connections and clear persistent sessions at the broker
 before relying on a cutoff. The authentication check happens on CONNECT.
@@ -157,7 +166,7 @@ curl -fsS -X POST "$base/$id/start"
 curl -fsS "$base/$id" | jq '{state,proplet_id,results}'
 ```
 
-For a disposable authentication test use a local Atom V2 binary, FluxMQ
+For a disposable authentication test use the pinned Atom V2 binary, FluxMQ
 v1.0.0 binary, PostgreSQL server tools, Python 3.11+ (or 3.10 with tomli)
 and the built CLI. Run as an unprivileged user. The test generates its own
 CA, database, credentials and loopback ports. It checks MQTT 5 SUBACK and

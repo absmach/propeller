@@ -35,5 +35,9 @@ hal
 
 # Private Atom provisioning files
 **/*.toml.d/
+**/*.d/manager.toml
+**/*.d/proxy.toml
+**/*.d/proplet-*.toml
+**/*.d/coordinator.toml
 .propeller-*
 **/config.toml

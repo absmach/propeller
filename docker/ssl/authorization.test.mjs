@@ -27,7 +27,7 @@ function decision(input, verified = "SUCCESS") {
     allow: () => { result = true; },
     deny: () => { result = false; },
   });
-  for (const byte of input) receive?.(Buffer.from([byte]));
+  for (let i = 0; i <= input.length; ++i) receive?.(input.subarray(0, i));
   return result;
 }
 

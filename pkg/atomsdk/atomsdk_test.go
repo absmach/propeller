@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/absmach/propeller/pkg/atomsdk"
@@ -119,4 +120,93 @@ func TestAtomContracts(t *testing.T) {
 	require.NoError(t, s.Revoke(ctx, entity, key.CredentialID))
 	require.NoError(t, s.DeleteChannel(ctx, tenant, channel))
 	require.NoError(t, s.DeleteEntity(ctx, entity))
+}
+
+type participantCase struct {
+	name                     string
+	assign, present, wrongID bool
+}
+
+func TestParticipantReconciliation(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []participantCase{
+		{name: "add", assign: true},
+		{name: "replay", assign: true, present: true},
+		{name: "remove after tenant permission lost", present: true},
+		{name: "wrong record", assign: true, wrongID: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			channel, tenant, member := uuid.NewString(), uuid.NewString(), uuid.NewString()
+			var writes atomic.Int32
+			server := tc.participants(t, tenant, channel, member, &writes)
+			defer server.Close()
+			s, err := atomsdk.New(atomsdk.Config{AtomURL: server.URL}).Login(t.Context(), "operator", "test")
+			require.NoError(t, err)
+			err = s.SetParticipant(t.Context(), tenant, channel, member, tc.assign)
+			if tc.wrongID {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			if tc.assign == tc.present {
+				require.Zero(t, writes.Load())
+			} else {
+				require.Equal(t, int32(1), writes.Load())
+			}
+		})
+	}
+}
+
+func (tc participantCase) participants(t *testing.T, tenant, channel, member string, writes *atomic.Int32) *httptest.Server {
+	t.Helper()
+	cursor := uuid.NewString()
+
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/login" {
+			fmt.Fprint(w, `{"token":"operator"}`)
+
+			return
+		}
+		var q struct {
+			Query     string
+			Variables struct{ I map[string]any }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+			t.Error(err)
+
+			return
+		}
+		in := q.Variables.I
+		switch {
+		case strings.Contains(q.Query, "appListMembers("):
+			if in["tenant_id"] != tenant || in["id"] != channel || in["field"] != "participants" {
+				t.Error("wrong participant query")
+			}
+			switch {
+			case in["after"] == nil:
+				fmt.Fprintf(w, `{"data":{"appListMembers":{"items":[{"id":%q}],"next":%q}}}`, cursor, cursor)
+			case in["after"] != cursor:
+				t.Error("wrong cursor")
+			case tc.present:
+				fmt.Fprintf(w, `{"data":{"appListMembers":{"items":[{"id":%q}],"next":null}}}`, member)
+			default:
+				fmt.Fprint(w, `{"data":{"appListMembers":{"items":[],"next":null}}}`)
+			}
+		case strings.Contains(q.Query, "appMembers("):
+			writes.Add(1)
+			if in["member"] != member || in["remove"] != !tc.assign || in["id"] != channel || in["tenant_id"] != tenant {
+				t.Error("wrong membership change")
+			}
+			id := channel
+			if tc.wrongID {
+				id = uuid.NewString()
+			}
+			fmt.Fprintf(w, `{"data":{"appMembers":{"id":%q}}}`, id)
+		case strings.Contains(q.Query, "authzCheck("):
+			fmt.Fprintf(w, `{"data":{"authzCheck":{"allowed":%t}}}`, tc.assign)
+		default:
+			t.Error("unexpected request")
+		}
+	}))
 }

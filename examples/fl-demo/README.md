@@ -477,7 +477,7 @@ If datasets are missing:
 4. **Check dataset format**: Verify the dataset JSON structure:
 
    ```bash
-   docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-file docker/fl.toml.d/participants.env exec local-data-store cat /data/datasets/$PROPLET_ENTITY_ID.json | jq '.schema, .proplet_id, .size'
+   docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-file docker/.env --env-file docker/fl.toml.d/participants.env exec local-data-store cat /data/datasets/$PROPLET_ENTITY_ID.json | jq '.schema, .proplet_id, .size'
    ```
 
 ### Dataset Format

@@ -10,9 +10,8 @@ function authenticate(s) {
     s.deny();
     return;
   }
-  let packet = Buffer.alloc(0);
-  s.on("upstream", (data) => {
-    packet = Buffer.concat([packet, data]);
+  // nginx preread supplies the complete buffered prefix on each callback.
+  s.on("upstream", (packet) => {
     const user = connectUsername(packet);
     if (user === null) return; // Await the rest of the CONNECT packet.
     s.off("upstream");

@@ -8,6 +8,9 @@ networks:
     external: true
     name: propeller-base-net
 
+volumes:
+  propeller-manager-v2-data:
+
 services:
   manager:
     user: "${PROPELLER_UID:-1000}:${PROPELLER_GID:-1000}"
@@ -55,6 +58,9 @@ services:
       # MANAGER_MQTT_TLS_CLIENT_KEY: ${MANAGER_MQTT_TLS_CLIENT_KEY}
       # MANAGER_MQTT_TLS_INSECURE_SKIP_VERIFY: ${MANAGER_MQTT_TLS_INSECURE_SKIP_VERIFY}
     volumes:
+      # Distroless supplies a writable /tmp for any host UID. Keep the
+      # default Badger and SQLite stores across credential remounts.
+      - propeller-manager-v2-data:/tmp
       - type: bind
         source: ${PROPELLER_CONFIG_DIR:-./config.toml.d}/manager.toml
         read_only: true
