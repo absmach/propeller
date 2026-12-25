@@ -92,43 +92,10 @@ func (r *Runner) Start(ctx context.Context) error {
 	for ctx.Err() == nil {
 		r.reap(ctx)
 
-		// Rotate past the last tenant considered. Only lease work that can
-		// start now, with at most one share per tenant and one wave per tick.
-		free := cap(slots) - len(slots)
-		share := (r.concurrency + len(r.tenants) - 1) / len(r.tenants)
-		for range r.tenants {
-			if free == 0 || ctx.Err() != nil {
-				break
-			}
-			tenantID := r.tenants[next]
-			next = (next + 1) % len(r.tenants)
-			limit := min(share, free)
-			query, cancel := context.WithTimeout(ctx, 3*time.Second)
-			claims, err := r.store.Claim(query, tenantID, limit, r.lease)
-			cancel()
-			if errors.Is(err, execution.ErrStopped) {
-				return execution.ErrStopped
-			}
-			if err != nil || len(claims) > limit {
-				r.failures.Add(1)
-
-				continue
-			}
-			for _, c := range claims {
-				if c.Tenant != tenantID {
-					r.failures.Add(1)
-
-					continue
-				}
-				free--
-				slots <- struct{}{}
-				active.Go(func() {
-					defer func() { <-slots }()
-					if r.process(ctx, c) != nil {
-						r.failures.Add(1)
-					}
-				})
-			}
+		var err error
+		next, err = r.pollClaims(ctx, next, slots, &active)
+		if err != nil {
+			return err
 		}
 		select {
 		case <-ctx.Done():
@@ -140,6 +107,66 @@ func (r *Runner) Start(ctx context.Context) error {
 	return ctx.Err()
 }
 
+func (r *Runner) pollClaims(ctx context.Context, next int, slots chan struct{}, active *sync.WaitGroup) (int, error) {
+	// With multiple claims per tenant, move the first served tenant to
+	// the back for the next tick. Always advancing past the last visit
+	// can leave the same tenant with only the remainder of every batch.
+	available := cap(slots) - len(slots)
+	free, cursor := available, next
+	share := (r.concurrency + len(r.tenants) - 1) / len(r.tenants)
+	for range r.tenants {
+		if free == 0 || ctx.Err() != nil {
+			break
+		}
+		tenantID := r.tenants[cursor]
+		cursor = (cursor + 1) % len(r.tenants)
+		if free == available || share == 1 {
+			next = cursor
+		}
+		limit := min(share, free)
+		claims, err := r.claim(ctx, tenantID, limit)
+		if err != nil {
+			return next, err
+		}
+		for _, c := range claims {
+			if c.Tenant != tenantID {
+				r.failures.Add(1)
+
+				continue
+			}
+			free--
+			slots <- struct{}{}
+			active.Go(func() {
+				defer func() { <-slots }()
+				if r.process(ctx, c) != nil && ctx.Err() == nil {
+					r.failures.Add(1)
+				}
+			})
+		}
+	}
+
+	return next, ctx.Err()
+}
+
+func (r *Runner) claim(ctx context.Context, tenantID string, limit int) ([]execution.Claim, error) {
+	query, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	claims, err := r.store.Claim(query, tenantID, limit, r.lease)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if errors.Is(err, execution.ErrStopped) {
+		return nil, execution.ErrStopped
+	}
+	if err != nil || len(claims) > limit {
+		r.failures.Add(1)
+
+		return nil, nil
+	}
+
+	return claims, nil
+}
+
 // Reap independently of available processors, even under saturation.
 func (r *Runner) reap(ctx context.Context) {
 	for _, tenantID := range r.tenants {
@@ -149,7 +176,7 @@ func (r *Runner) reap(ctx context.Context) {
 		query, cancel := context.WithTimeout(ctx, 3*time.Second)
 		_, err := r.store.ReapExpired(query, tenantID, execution.MaxBatch)
 		cancel()
-		if err != nil {
+		if err != nil && ctx.Err() == nil {
 			r.failures.Add(1)
 		}
 	}

@@ -99,3 +99,57 @@ func TestFairnessAndShutdown(t *testing.T) {
 		require.Positive(t, r.Failures())
 	})
 }
+
+type backlog struct {
+	execution.Store
+
+	count map[string]int
+}
+
+func (*backlog) StopClaims() {}
+
+func (*backlog) ReapExpired(context.Context, string, int) (int64, error) {
+	return 0, nil
+}
+
+func (q *backlog) Claim(_ context.Context, tenantID string, limit int, ttl time.Duration) ([]execution.Claim, error) {
+	batch := make([]execution.Claim, limit)
+	for i := range batch {
+		q.count[tenantID]++
+		batch[i] = execution.Claim{
+			Tenant: tenantID, Generation: int64(q.count[tenantID]), Stage: execution.Apply, LeaseUntil: time.Now().Add(ttl),
+		}
+	}
+
+	return batch, nil
+}
+
+func TestUnevenTenantShares(t *testing.T) {
+	t.Parallel()
+	// Cover a partial final share after both a full and a partial traversal.
+	for _, capacity := range []int{57, 11, 3} {
+		synctest.Test(t, func(t *testing.T) {
+			q := &backlog{count: make(map[string]int)}
+			tenants := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
+			r := &Runner{
+				store: q, tenants: tenants, poll: time.Second, lease: time.Minute, concurrency: capacity,
+				apply: func(context.Context, execution.Claim) error { return nil },
+			}
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			done := make(chan error, 1)
+			go func() { done <- r.Start(ctx) }()
+			synctest.Wait()
+			for range len(tenants) - 1 {
+				time.Sleep(time.Second)
+				synctest.Wait()
+			}
+			stop()
+			require.ErrorIs(t, <-done, context.Canceled)
+			for _, id := range tenants {
+				require.Equal(t, capacity, q.count[id], "claims for tenant %s", id)
+			}
+			require.Zero(t, r.Failures())
+		})
+	}
+}
