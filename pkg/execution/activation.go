@@ -112,7 +112,8 @@ func (r *PostgresRegistry) SetLifecycle(ctx context.Context, key Key, expectedGe
 			activation = CASE WHEN $4 = 'retired' AND activation = 'pending' THEN 'draft' ELSE activation END
 		WHERE tenant = $1 AND trigger_id = $2 AND generation = $3 AND (
 			($4 = 'paused' AND lifecycle IN ('draft', 'active')) OR
-			($4 = 'active' AND lifecycle = 'paused' AND active_revision IS NOT NULL) OR
+			($4 = 'active' AND lifecycle = 'paused' AND active_revision IS NOT NULL
+				AND (atom_until IS NULL OR atom_until > statement_timestamp())) OR
 			($4 = 'retired' AND lifecycle <> 'retired')
 		) RETURNING `+statusColumns, key.Tenant, key.TriggerID, expectedGeneration, state), ErrConflict)
 }

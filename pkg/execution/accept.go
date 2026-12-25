@@ -181,7 +181,7 @@ func selectActive(ctx context.Context, tx *sql.Tx, tenant string, ids []string) 
 		return nil, err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT trigger_id, active_revision FROM execution_triggers
-		WHERE tenant = $1 AND trigger_id = ANY($2::text[]) AND lifecycle = 'active'
+		WHERE tenant = $1 AND trigger_id = ANY($2::text[]) AND `+eligible+`
 		ORDER BY trigger_id COLLATE "C"`, tenant, ids)
 	if err != nil {
 		return nil, err

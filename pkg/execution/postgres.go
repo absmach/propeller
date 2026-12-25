@@ -95,33 +95,51 @@ func (r *PostgresRegistry) Save(ctx context.Context, key Key, expectedGeneration
 		return Status{}, err
 	}
 
-	// A concurrent insertion of the same function may finish while this
-	// statement waits. Compare in the next statement's fresh snapshot.
-	_, err = tx.ExecContext(ctx, `INSERT INTO execution_functions (tenant, version, manifest)
-		VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, key.Tenant, candidate.Function.ID, manifest)
-	if err != nil {
+	if err := insertVersion(ctx, tx, key, rev, candidate.Function.ID, candidate.TaskID, manifest, definition, false); err != nil {
 		return Status{}, err
-	}
-	result, err := tx.ExecContext(ctx, `INSERT INTO execution_trigger_versions
-		(tenant, trigger_id, revision, function_version, task_id, definition)
-		SELECT tenant, $2, $3, version, $5, $6 FROM execution_functions
-		WHERE tenant = $1 AND version = $4 AND manifest = $7::jsonb`,
-		key.Tenant, key.TriggerID, rev, candidate.Function.ID, candidate.TaskID, definition, manifest)
-	if err != nil {
-		return Status{}, err
-	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return Status{}, err
-	}
-	if count != 1 {
-		return Status{}, ErrConflict
 	}
 	if err := tx.Commit(); err != nil {
 		return Status{}, err
 	}
 
 	return status, nil
+}
+
+// PrepareAtom checks the catalog and authenticated readiness before any
+// locks. The returned operation installs only those exact immutable bytes
+// in the source's short progress and publication transaction.
+func (r *PostgresRegistry) PrepareAtom(ctx context.Context, candidate Snapshot) (func(context.Context, *sql.Tx) error, error) {
+	key, rev := candidate.Trigger.Key, candidate.Trigger.Revision
+	if err := r.check(ctx, key, candidate); err != nil {
+		return nil, err
+	}
+	manifest, err := json.Marshal(candidate.Function)
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	definition, err := json.Marshal(candidate.Trigger)
+	if err != nil {
+		return nil, ErrInvalid
+	}
+
+	return func(ctx context.Context, tx *sql.Tx) error {
+		return insertVersion(ctx, tx, key, rev, candidate.Function.ID, candidate.TaskID, manifest, definition, true)
+	}, nil
+}
+
+func insertVersion(ctx context.Context, tx *sql.Tx, key Key, rev int64, function, task string, manifest, definition []byte, verified bool) error {
+	// Compare a concurrent function insertion in a fresh statement snapshot.
+	_, err := tx.ExecContext(ctx, `INSERT INTO execution_functions (tenant, version, manifest)
+		VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, key.Tenant, function, manifest)
+	if err != nil {
+		return err
+	}
+
+	return changed(tx.ExecContext(ctx, `INSERT INTO execution_trigger_versions
+		(tenant, trigger_id, revision, function_version, task_id, definition, verified)
+		SELECT tenant, $2, $3, version, $5, $6, $8 FROM execution_functions
+		WHERE tenant = $1 AND version = $4 AND manifest = $7::jsonb`,
+		key.Tenant, key.TriggerID, rev, function, task, definition, manifest, verified))
 }
 
 type rowQueryer interface {
@@ -156,33 +174,34 @@ func (r *PostgresRegistry) Pinned(ctx context.Context, key Key, revision int64) 
 
 // Active is for inspection. Use ActiveInTx for durable acceptance.
 func (r *PostgresRegistry) Active(ctx context.Context, key Key) (Snapshot, error) {
-	status, err := r.Status(ctx, key)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	if status.Lifecycle != Active {
-		return Snapshot{}, ErrInactive
-	}
-
-	return r.Pinned(ctx, key, status.ActiveRevision)
+	return active(ctx, r.db, key, "", ErrNotFound)
 }
 
 // ActiveInTx serializes receipt acceptance with publication, pause and
 // retirement. Use a short READ COMMITTED transaction and lock keys in sorted
 // order. Do not perform any remote calls while holding this lock.
 func ActiveInTx(ctx context.Context, tx *sql.Tx, key Key) (Snapshot, error) {
+	return active(ctx, tx, key, " FOR SHARE", ErrInactive)
+}
+
+const eligible = `lifecycle = 'active' AND (atom_until IS NULL OR atom_until > statement_timestamp())`
+
+func active(ctx context.Context, q rowQueryer, key Key, lock string, missing error) (Snapshot, error) {
 	var revision int64
-	err := tx.QueryRowContext(ctx, `SELECT active_revision FROM execution_triggers
-		WHERE tenant = $1 AND trigger_id = $2 AND lifecycle = 'active' FOR SHARE`,
+	err := q.QueryRowContext(ctx, `SELECT CASE WHEN `+eligible+` THEN active_revision ELSE 0 END FROM execution_triggers
+		WHERE tenant = $1 AND trigger_id = $2`+lock,
 		key.Tenant, key.TriggerID).Scan(&revision)
 	if errors.Is(err, sql.ErrNoRows) {
-		return Snapshot{}, ErrInactive
+		return Snapshot{}, missing
 	}
 	if err != nil {
 		return Snapshot{}, err
 	}
+	if revision == 0 {
+		return Snapshot{}, ErrInactive
+	}
 
-	return version(ctx, tx, key, revision, false)
+	return version(ctx, q, key, revision, false)
 }
 
 func (r *PostgresRegistry) validate(ctx context.Context, key Key, s Snapshot) error {

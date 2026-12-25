@@ -26,7 +26,7 @@ func (a current) dispatch(ctx context.Context, tx *sql.Tx, worker string) error 
 	// An edit does not invalidate historical versions. Pause or retirement
 	// prevents new dispatch intent for every revision of the binding.
 	var active bool
-	err := tx.QueryRowContext(ctx, `SELECT lifecycle = 'active' FROM execution_triggers
+	err := tx.QueryRowContext(ctx, `SELECT `+eligible+` FROM execution_triggers
 		WHERE tenant = $1 AND trigger_id = $2 FOR SHARE`, a.Tenant, a.key.TriggerID).Scan(&active)
 	if err != nil {
 		return err
