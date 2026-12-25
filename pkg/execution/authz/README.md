@@ -56,7 +56,7 @@ IDs further qualify each action rule.
 | `edit`, `activate`, `pause` | Trigger | Separate caller grants for saving, activating or rolling back, and pausing or resuming |
 | `list` | Tenant UUID | Caller may query this tenant, check each row separately |
 | `history`, `retry`, `cancel` | Trigger from stored run | Specific caller grant for this trigger and command |
-| `invoke` | Trigger | Actor may originate this work and the bound principal may run it on the configured task and eligible worker |
+| `invoke` | Trigger | Actor may originate this work and the bound principal may run the pinned task on a worker approved for that task |
 | `apply` | Trigger, template and output | Recheck invocation, then actor, principal and dedicated writer for this destination |
 | `readConfig`, `consume` | Source binding ID | Dedicated scoped reader or consumer for this binding |
 | `configureSchedule`, `inspectSchedule` | Schedule | Caller grant. Configuration also checks edit and invocation on the bound trigger |
@@ -131,6 +131,38 @@ a trusted certificate. HTTP is accepted only on numeric loopback for tests.
   }]
 }
 ```
+
+## Upgrades and rollback
+
+Keep one `invoke` rule per tenant and trigger. The single `task` and
+`workers` fields above remain valid. To run two function versions during
+an upgrade, replace those two fields with this member of the same rule.
+
+```json
+{
+  "placements": {
+    "task-1": ["worker-1"],
+    "task-2": ["worker-2", "worker-3"]
+  }
+}
+```
+
+Each key is an exact deployment task ID. Only the workers in that task's
+list can receive it. Manager rejects empty grants, wildcards, duplicate
+task keys and policies that combine both forms. The rule's actor, principal,
+source or schedule binding stays the same across versions. Each allowed
+output still needs its own `apply` rule.
+
+Keep both versions in the [deployment](../../../manager/runner/README.md)
+and restart every Manager with the matching policy before activating the
+new revision. Activation, rollback, resume and Atom refresh must reach an
+approved worker in the version's pool. For schedules, save the schedule
+against the selected revision after changing the active pointer. Previously
+accepted runs keep their own revision, task and digest. Retain both grants
+until those runs and actions have drained and the rollback window closes.
+To withdraw a version, remove its deployment approval and placement together.
+Removing just the placement fails Manager startup while the deployment
+still lists that task. Withdrawal blocks queued dispatches and pending effects.
 
 ## Adapter contract
 

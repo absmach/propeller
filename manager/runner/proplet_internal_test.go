@@ -4,6 +4,9 @@ package runner
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -17,6 +20,55 @@ import (
 	"github.com/bytecodealliance/wasmtime-go/v48"
 	"github.com/stretchr/testify/require"
 )
+
+// VersionDeployment shares the isolated database and Proplet fixtures with
+// the external test, which imports the production Manager engine.
+func VersionDeployment(t *testing.T, dir, tenantID, principal string) (db *sql.DB, v1, v2 execution.Snapshot) {
+	t.Helper()
+	bin := os.Getenv("PROPELLER_EXECUTION_TEST_PROPLET")
+	if bin == "" {
+		t.Skip("set PROPELLER_EXECUTION_TEST_PROPLET to a local Proplet binary")
+	}
+	bin, err := filepath.Abs(bin)
+	require.NoError(t, err)
+	db = database(t)
+	wat, err := os.ReadFile("../../tools/ci/evaluate/evaluate.wat")
+	require.NoError(t, err)
+	first, err := wasmtime.Wat2Wasm(string(wat))
+	require.NoError(t, err)
+	second, err := wasmtime.Wat2Wasm(strings.Replace(string(wat), "f64.gt", "f64.lt", 1))
+	require.NoError(t, err)
+	cfg, client := fixture(t, dir, first)
+	dep := &cfg.Tenants[0]
+	dep.ID = tenantID
+	runProplet(t, bin, dir, client, cfg)
+	offline := dep.Workers[0]
+	offline.ID, offline.Address, offline.PeerSHA256 = "offline", "127.0.0.1:1", strings.Repeat("ab", 32)
+	other := offline
+	other.ID, other.Pool, other.PeerSHA256 = "other-worker", "other-pool", strings.Repeat("cd", 32)
+	dep.Workers = append(dep.Workers, offline, other)
+	old := dep.Approvals[0]
+	old.Source = execution.Source{Type: "schedule", Binding: "daily"}
+	old.TaskID, old.Function.ID, old.RunAs, old.Actions = "task-v1", "version-1", principal, []execution.Action{}
+	next := old
+	next.TaskID, next.Function.ID = "task-v2", "version-2"
+	next.ArtifactFile = write(t, dir, "next.wasm", second)
+	next.Function.Digest = fmt.Sprintf("sha256:%x", sha256.Sum256(second))
+	dep.Approvals = []grant{next}
+	require.NoError(t, os.Rename(save(t, dir, cfg), filepath.Join(dir, "only-v2.json")))
+	dep.Approvals = []grant{old, next}
+	save(t, dir, cfg)
+	snapshot := func(g grant, revision int64) execution.Snapshot {
+		return execution.Snapshot{TaskID: g.TaskID, Function: g.Function, Trigger: execution.Trigger{
+			Tenant: tenantID, TriggerID: g.TriggerID, FunctionVersion: g.Function.ID, Revision: revision,
+			Source: g.Source, RunAs: principal, Inputs: map[string]execution.Mapping{
+				"reading": {Value: []byte("2")}, "limit": {Value: []byte("1")},
+			},
+		}}
+	}
+
+	return db, snapshot(old, 1), snapshot(next, 2)
+}
 
 func TestProplet(t *testing.T) {
 	t.Parallel()

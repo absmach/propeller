@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"time"
 
@@ -68,15 +69,16 @@ type key struct {
 type rule struct {
 	key
 
-	Actor      permission        `json:"actor,omitzero"`
-	RunAs      string            `json:"runAs,omitempty"`
-	Principal  permission        `json:"principal,omitzero"`
-	Service    string            `json:"service,omitempty"`
-	Permission permission        `json:"permission,omitzero"`
-	Task       string            `json:"task,omitempty"`
-	Workers    []string          `json:"workers,omitempty"`
-	Schedule   string            `json:"schedule,omitempty"`
-	Source     *execution.Source `json:"source,omitempty"`
+	Actor      permission          `json:"actor,omitzero"`
+	RunAs      string              `json:"runAs,omitempty"`
+	Principal  permission          `json:"principal,omitzero"`
+	Service    string              `json:"service,omitempty"`
+	Permission permission          `json:"permission,omitzero"`
+	Task       string              `json:"task,omitempty"`
+	Workers    []string            `json:"workers,omitempty"`
+	Placements map[string][]string `json:"placements,omitempty"`
+	Schedule   string              `json:"schedule,omitempty"`
+	Source     *execution.Source   `json:"source,omitempty"`
 }
 
 func (op Operation) operator() bool {
@@ -97,7 +99,7 @@ func (r rule) valid(tenantID string) bool {
 	if r.Op != Apply && (r.Template != "" || r.Output != "") {
 		return false
 	}
-	if r.Op != Invoke && (r.Task != "" || len(r.Workers) != 0 || r.Schedule != "" || r.Source != nil) {
+	if r.Op != Invoke && (r.Task != "" || len(r.Workers) != 0 || r.Placements != nil || r.Schedule != "" || r.Source != nil) {
 		return false
 	}
 
@@ -109,8 +111,7 @@ func (r rule) validTargets() bool {
 	noPrincipal := r.RunAs == "" && r.Principal == (permission{})
 	switch r.Op {
 	case Invoke:
-		return r.Actor.valid() && validID(r.RunAs) && r.Principal.valid() && noService &&
-			r.Task != "" && len(r.Workers) != 0 && !slices.Contains(r.Workers, "")
+		return r.Actor.valid() && validID(r.RunAs) && r.Principal.valid() && noService
 	case Apply:
 		return r.Actor.valid() && validID(r.RunAs) && r.Principal.valid() && r.Template != "" &&
 			r.Output != "" && validID(r.Service) && r.Permission.valid()
@@ -121,6 +122,39 @@ func (r rule) validTargets() bool {
 	default:
 		return false
 	}
+}
+
+var placementID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+
+// Normalize the original single-task policy once. Mixing forms must never
+// widen a grant, and workers for different tasks must never be pooled.
+func indexPlacements(r *rule) bool {
+	if r.Placements == nil {
+		r.Placements = map[string][]string{r.Task: r.Workers}
+	} else if r.Task != "" || r.Workers != nil || len(r.Placements) == 0 {
+		return false
+	}
+	for task, workers := range r.Placements {
+		if !placementID.MatchString(task) || len(workers) == 0 {
+			return false
+		}
+		for _, worker := range workers {
+			if !placementID.MatchString(worker) {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+func (r rule) matchesSource(source execution.Source) bool {
+	if r.Schedule != "" || source.Type == "schedule" {
+		return r.Schedule != "" && source == (execution.Source{Type: "schedule", Binding: r.Schedule})
+	}
+
+	// A direct-only invocation rule grants no source admission rights.
+	return r.Source == nil || *r.Source == source
 }
 
 // Only deployment-approved ingress bindings can supply a non-interactive
@@ -188,6 +222,9 @@ func (t *tenant) index() error {
 	t.rules = make(map[key]rule)
 	for i := range t.Rules {
 		r := &t.Rules[i]
+		if r.Op == Invoke && !indexPlacements(r) {
+			return errConfig
+		}
 		if !r.valid(t.ID) || t.rules[r.key].ID != "" || !assign(r.RunAs, "runner") || !assign(r.Service, string(r.Op)+"/"+r.Template) {
 			return errConfig
 		}

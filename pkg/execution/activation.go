@@ -64,12 +64,26 @@ func (r *PostgresRegistry) Activate(ctx context.Context, key Key, expectedGenera
 	) SELECT `+statusColumns+` FROM published`, key.Tenant, key.TriggerID, pending.Generation), ErrConflict)
 }
 
+// A shared task can have distinct worker grants for different triggers.
+// Carry the key through every probe, including resume and Atom publication.
+type triggerReadiness interface {
+	CheckTrigger(ctx context.Context, key Key, taskID string, function FunctionVersion) (Confirmation, error)
+}
+
+func (r *PostgresRegistry) probe(ctx context.Context, key Key, s Snapshot) (Confirmation, error) {
+	if scoped, ok := r.readiness.(triggerReadiness); ok {
+		return scoped.CheckTrigger(ctx, key, s.TaskID, s.Function)
+	}
+
+	return r.readiness.Check(ctx, key.Tenant, s.TaskID, s.Function)
+}
+
 func (r *PostgresRegistry) check(ctx context.Context, key Key, s Snapshot) error {
 	if err := r.validate(ctx, key, s); err != nil {
 		return err
 	}
 	f := s.Function
-	observed, err := r.readiness.Check(ctx, key.Tenant, s.TaskID, f)
+	observed, err := r.probe(ctx, key, s)
 	if err != nil || !observed.Ready {
 		return ErrNotReady
 	}

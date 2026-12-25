@@ -170,18 +170,17 @@ func (a *Authority) Authorize(ctx context.Context, op Operation, tenantID, id st
 // a client-selected trigger or expose data before this check.
 func (a *Authority) AuthorizeRun(ctx context.Context, op Operation, run execution.Run) error {
 	caller, _ := Caller(ctx)
-	if run.ID == uuid.Nil || (op != History && op != Retry && op != Cancel) || (op == Retry && !validID(run.Actor)) {
+	if run.ID == uuid.Nil || (op != History && op != Retry && op != Cancel) || (op == Retry && (!validID(run.Actor) || run.TaskID == "")) {
 		a.audit(ctx, key{Op: op, ID: run.ID.String()}, caller, "", execution.ErrUnapproved)
 
 		return execution.ErrUnapproved
 	}
 
 	// A retry by the original actor is a fresh request using today's
-	// bearer. A separately authorized operator can retry a device's work
-	// without becoming the actor or changing the run's pinned identity.
+	// bearer and the pinned task. A separately authorized operator can
+	// retry a device's work without changing either pinned identity.
 	if op == Retry && run.Actor == caller.Subject {
-		k := execution.Key{Tenant: run.Tenant, TriggerID: run.TriggerID}
-		if err := a.AuthorizeInvocation(ctx, k, run.Actor, run.Principal); err != nil {
+		if _, err := a.execute(ctx, key{Op: Invoke, ID: run.TriggerID}, run, "", ""); err != nil {
 			a.audit(ctx, key{Op: op, ID: run.ID.String()}, caller, run.Principal, err)
 
 			return err
@@ -282,6 +281,28 @@ func (a *Authority) AuthorizeInput(ctx context.Context, trigger execution.Trigge
 	return err
 }
 
+// ApprovedWorkers checks the trusted deployment against the static policy
+// before publication. It confers no actor, service or dispatch rights.
+func (a *Authority) ApprovedWorkers(grant execution.Approval) ([]string, error) {
+	if a == nil || a.tenants[grant.Tenant] == nil {
+		return nil, execution.ErrUnapproved
+	}
+	t := a.tenants[grant.Tenant]
+	r := t.rules[key{Op: Invoke, ID: grant.TriggerID}]
+	workers := r.Placements[grant.TaskID]
+	if len(workers) == 0 || grant.RunAs != r.RunAs || !r.matchesSource(grant.Source) {
+		return nil, execution.ErrUnapproved
+	}
+	for _, out := range grant.Actions {
+		action := key{Op: Apply, ID: grant.TriggerID, Template: out.ActionTemplate, Output: out.OutputID}
+		if _, ok := t.rules[action]; !ok {
+			return nil, execution.ErrUnapproved
+		}
+	}
+
+	return slices.Clone(workers), nil
+}
+
 // AuthorizeBackgroundDispatch binds an unprivileged queue loop to the
 // persisted tenant for one placement check. A caller context is rejected.
 func (a *Authority) AuthorizeBackgroundDispatch(ctx context.Context, run execution.Run, worker string) error {
@@ -343,8 +364,9 @@ func (a *Authority) execute(ctx context.Context, k key, run execution.Run, worke
 	if err != nil || run.Principal == "" || run.Principal != r.RunAs {
 		return Access{}, execution.ErrUnapproved
 	}
-	if k.Op == Invoke && ((worker != "" && !slices.Contains(r.Workers, worker)) ||
-		(run.TaskID != "" && r.Task != run.TaskID) || (schedule != "" && r.Schedule != schedule)) {
+	workers := r.Placements[run.TaskID]
+	if k.Op == Invoke && ((worker != "" && !slices.Contains(workers, worker)) ||
+		(run.TaskID != "" && len(workers) == 0) || (schedule != "" && r.Schedule != schedule)) {
 		return Access{}, execution.ErrUnapproved
 	}
 	if err := a.actor(ctx, t, s, run.Actor, r.Actor); err != nil {

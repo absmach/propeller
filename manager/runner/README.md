@@ -14,13 +14,13 @@ consumers. The embedding Manager owns their lifecycle and authorization.
    the Manager factory. Migrate before starting multiple Managers. Pass the
    database and store from the same repository set. Each Manager needs its own
    store instance because shutdown closes its claim gate.
-3. Construct the runner once. Supply a real `dispatch.Authorize` and a
+3. Construct the runner once. Supply the loaded `*authz.Authority` and a
    `func(context.Context, execution.Claim) error` action processor. Missing
-   callbacks or invalid deployment files fail startup. Neither callback may
-   ignore cancellation or log arguments, result bodies or provider errors.
+   grants or invalid deployment files fail startup. The processor must
+   honor cancellation and keep arguments, results and provider errors private.
 
 ```go
-r, err := runner.New(repos.ExecutionDB, repos.Execution, deploymentPath, authorize, apply)
+r, err := runner.NewWithAuthority(repos.ExecutionDB, repos.Execution, deploymentPath, authority, apply)
 if err != nil {
     return err
 }
@@ -28,6 +28,13 @@ if err != nil {
 // Use the Manager's shared cancellation context and errgroup.
 group.Go(func() error { return r.Start(ctx) })
 ```
+
+Manager uses `NewWithAuthority` to cross-check every approved task,
+principal, output and worker pool against the [invocation policy](../../pkg/execution/authz/README.md#upgrades-and-rollback).
+Each version needs at least one matching route in its tenant and pool.
+The registry probes only approved routes, including when several triggers
+share a task. Embedders using the original `New` with a custom dispatch
+callback remain responsible for their own placement policy at activation.
 
 Use the returned tenant list as an allowlist for the other adapters. It is a
 copy. Authenticate and authorize each operation separately, including reads,
