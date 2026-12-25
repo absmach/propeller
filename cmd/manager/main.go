@@ -137,7 +137,7 @@ func main() {
 		return
 	}
 
-	repos, err := storage.NewRepositories(storageCfg)
+	repos, err := storage.NewRepositoriesContext(ctx, storageCfg)
 	if err != nil {
 		logger.Error("failed to initialize storage", slog.String("error", err.Error()))
 		exitCode = 1
@@ -150,6 +150,11 @@ func main() {
 				logger.Error("database close error", slog.Any("error", err))
 			}
 		}()
+	}
+
+	if repos.Execution != nil {
+		context.AfterFunc(ctx, repos.Execution.StopClaims)
+		defer repos.Execution.StopClaims()
 	}
 
 	pluginRegistry, err := plugin.LoadDirectory(ctx, cfg.PluginDir, logger)
