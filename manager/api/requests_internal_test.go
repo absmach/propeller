@@ -93,12 +93,24 @@ func TestTaskReqValidateElasticConfig(t *testing.T) {
 			wantErr:  false,
 		},
 		{
-			desc: "valid runtime config",
+			desc: "inline WASI policy",
+			metadata: task.Metadata{task.MetadataElasticKey: map[string]any{
+				task.ElasticWasiSecurity: "arguments = [\"--verbose\"]",
+			}},
+		},
+		{
+			desc: "WASI policy provider",
+			metadata: task.Metadata{task.MetadataElasticKey: map[string]any{
+				task.ElasticWasiPEP: "pep-1",
+			}},
+		},
+		{
+			desc: "inline policy and policy provider are mutually exclusive",
 			metadata: task.Metadata{task.MetadataElasticKey: map[string]any{
 				task.ElasticWasiSecurity: "arguments = [\"--verbose\"]",
 				task.ElasticWasiPEP:      "pep-1",
 			}},
-			wantErr: false,
+			wantErr: true,
 		},
 		{
 			desc: "unknown keys in the reserved map are allowed",
