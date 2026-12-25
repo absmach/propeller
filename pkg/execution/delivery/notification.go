@@ -9,6 +9,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/mail"
@@ -40,7 +41,7 @@ type Notification struct {
 
 	kind, recipient, url, token string
 	lookup                      bool
-	client                      *http.Client
+	dialer                      *tls.Dialer
 	file                        *Artifact
 }
 
@@ -76,20 +77,15 @@ func notification(db *sql.DB, cfg Config, ep Endpoint, kind, recipient string, f
 	if ep.Roots != nil {
 		roots = ep.Roots.Clone()
 	}
-	// Dedicated transport: no ambient proxy, cookies, redirects, automatic
-	// decompression or retry on a reused connection carrying an idempotency key.
-	client := &http.Client{
-		Timeout:       cfg.Timeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		Transport: &http.Transport{
-			TLSClientConfig:   &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
-			DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 16 << 10,
-		},
+	// tls.Dialer applies the timeout across both TCP dial and TLS handshake.
+	dialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: cfg.Timeout},
+		Config:    &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
 	}
 
 	return &Notification{
 		binding: b, kind: kind, recipient: recipient, url: ep.URL,
-		token: ep.Token, lookup: ep.Lookup, client: client, file: file,
+		token: ep.Token, lookup: ep.Lookup, dialer: dialer, file: file,
 	}, nil
 }
 
@@ -188,7 +184,20 @@ func (n *Notification) request(ctx context.Context, method, key string, body []b
 	req.Header.Set("Authorization", "Bearer "+n.token)
 	req.Header.Set("Idempotency-Key", key)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := n.client.Do(req)
+	// net/http detaches dials from request cancellation for connection reuse.
+	// Give this one request its own transport and keep the original, possibly
+	// shorter deadline through DNS, TCP and TLS. No proxy or redirect fallback.
+	client := &http.Client{
+		Timeout:       n.cfg.Timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: &http.Transport{
+			DialTLSContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+				return n.dialer.DialContext(ctx, network, addr)
+			},
+			DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 16 << 10,
+		},
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		// Dial, TLS and queue timeouts before obtaining a connection cannot
 		// have submitted an HTTP request on this dedicated transport.

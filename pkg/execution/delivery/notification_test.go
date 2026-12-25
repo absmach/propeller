@@ -9,6 +9,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -63,6 +64,36 @@ func TestTimeoutBeforeAcceptance(t *testing.T) {
 	require.Equal(t, execution.Unknown, n.Lookup(t.Context(), retry(e)))
 	require.Equal(t, execution.Confirmed, n.Send(t.Context(), retry(e)))
 	require.Equal(t, int32(1), posts.Load())
+}
+
+func TestHandshakeStopsWithCallerDeadline(t *testing.T) {
+	t.Parallel()
+	db, cfg := database(t), config()
+	listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer listener.Close()
+	ep := delivery.Endpoint{URL: "https://" + listener.Addr().String(), Token: token}
+	gateway, err := delivery.NewWebhook(db, cfg, ep, nil)
+	require.NoError(t, err)
+	e := effect(cfg)
+	for range 2 {
+		// Leave the ClientHello unanswered until the shorter caller budget
+		// expires. Each safe retry must close its own socket promptly.
+		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		outcome := gateway.Send(ctx, e)
+		cancel()
+		require.Equal(t, execution.NotSent, outcome)
+		deadline := time.Now().Add(time.Second)
+		require.NoError(t, listener.SetDeadline(deadline))
+		conn, err := listener.AcceptTCP()
+		require.NoError(t, err)
+		require.NoError(t, conn.SetReadDeadline(deadline))
+		n, err := io.Copy(io.Discard, conn)
+		require.NoError(t, conn.Close())
+		require.NoError(t, err, "client left a TLS socket open")
+		require.Positive(t, n)
+		e = retry(e)
+	}
 }
 
 func TestTimeoutAfterAcceptance(t *testing.T) {

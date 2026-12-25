@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,8 @@ import (
 	"github.com/absmach/propeller/pkg/execution/actions"
 	"github.com/absmach/propeller/pkg/execution/delivery"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/require"
 )
 
@@ -232,4 +235,57 @@ func TestCollectionBeforeCreate(t *testing.T) {
 	var remaining int
 	require.NoError(t, db.QueryRowContext(ctx, "SELECT count(*) FROM execution_artifacts").Scan(&remaining))
 	require.Zero(t, remaining)
+}
+
+// Cancel as soon as PostgreSQL acknowledges COMMIT, before control returns
+// to the adapter. All transaction operations must share the caller's budget.
+type creationTrace struct {
+	cancel     context.CancelFunc
+	committing bool
+	deadlines  []time.Time
+}
+
+func (tr *creationTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	tr.committing = strings.EqualFold(q.SQL, "commit")
+	if strings.EqualFold(q.SQL, "begin") || strings.Contains(q.SQL, "FOR UPDATE") || tr.committing {
+		deadline, _ := ctx.Deadline()
+		tr.deadlines = append(tr.deadlines, deadline)
+	}
+
+	return ctx
+}
+
+func (tr *creationTrace) TraceQueryEnd(_ context.Context, _ *pgx.Conn, result pgx.TraceQueryEndData) {
+	if tr.committing && result.Err == nil {
+		tr.cancel()
+	}
+}
+
+func TestCreationDeadlineAndCancellation(t *testing.T) {
+	t.Parallel()
+	owner := database(t)
+	pg, err := pgx.ParseConfig(os.Getenv("PROPELLER_EXECUTION_TEST_DSN"))
+	require.NoError(t, err)
+	var schema string
+	require.NoError(t, owner.QueryRowContext(t.Context(), "SELECT current_schema()").Scan(&schema))
+	pg.RuntimeParams["search_path"] = schema
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	trace := &creationTrace{cancel: cancel}
+	pg.Tracer = trace
+	db := stdlib.OpenDB(*pg)
+	defer db.Close()
+	cfg := config()
+	a, dir := artifact(t, db, cfg, "text/csv", func(context.Context, actions.Effect, io.Writer) error {
+		t.Fatal("renderer started after cancellation")
+
+		return nil
+	})
+	require.Equal(t, execution.NotSent, a.Send(ctx, effect(cfg)))
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	deadline, _ := ctx.Deadline()
+	require.Equal(t, []time.Time{deadline, deadline, deadline}, trace.deadlines)
+	files, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, files)
 }

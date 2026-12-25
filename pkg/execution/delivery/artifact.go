@@ -15,6 +15,8 @@ import (
 	"github.com/absmach/propeller/pkg/execution"
 	"github.com/absmach/propeller/pkg/execution/actions"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 // Reference contains no bucket path, download URL or authorization.
@@ -294,29 +296,35 @@ func (a *Artifact) create(ctx context.Context, o *object) (*os.File, error) {
 		return nil, ErrUnavailable
 	}
 	defer conn.Close()
-	// A canceled caller must not cause database/sql to release the row lock
-	// asynchronously while the filesystem is still creating the object.
-	tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
-	if err != nil {
-		return nil, ErrUnavailable
-	}
-	defer func() { _ = tx.Rollback() }()
-	var id uuid.UUID
-	err = tx.QueryRowContext(ctx, `SELECT object_id FROM execution_artifacts
-		WHERE tenant=$1 AND destination=$2 AND object_id=$3 AND attempt=$4
-			AND state='temporary' AND expires_at>clock_timestamp() FOR UPDATE`,
-		a.cfg.Tenant, a.cfg.Name, o.id, o.attempt).Scan(&id)
+	// pgx applies ctx to BEGIN, COMMIT and ROLLBACK. Cancellation between
+	// statements cannot trigger an asynchronous rollback during OpenFile.
+	var f *os.File
+	err = conn.Raw(func(raw any) error {
+		pg, ok := raw.(*stdlib.Conn)
+		if !ok {
+			return ErrUnavailable
+		}
+
+		return pgx.BeginFunc(ctx, pg.Conn(), func(tx pgx.Tx) error {
+			var id uuid.UUID
+			err := tx.QueryRow(ctx, `SELECT object_id FROM execution_artifacts
+				WHERE tenant=$1 AND destination=$2 AND object_id=$3 AND attempt=$4
+					AND state='temporary' AND expires_at>clock_timestamp() FOR UPDATE`,
+				a.cfg.Tenant, a.cfg.Name, o.id, o.attempt).Scan(&id)
+			if err != nil || ctx.Err() != nil {
+				return ErrUnavailable
+			}
+			f, err = a.root.OpenFile(o.name(), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+
+			return err
+		})
+	})
 	if err != nil || ctx.Err() != nil {
-		return nil, ErrUnavailable
-	}
-	f, err := a.root.OpenFile(o.name(), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return nil, ErrUnavailable
-	}
-	if tx.Commit() != nil {
-		_ = f.Close()
-		// Only this attempt can promote the new file and it never will.
-		_ = a.root.Remove(o.name())
+		if f != nil {
+			_ = f.Close()
+			// Only this attempt can promote the new file and it never will.
+			_ = a.root.Remove(o.name())
+		}
 
 		return nil, ErrUnavailable
 	}
@@ -330,6 +338,11 @@ func (a *Artifact) upload(ctx context.Context, e actions.Effect, o *object) erro
 		return ErrUnavailable
 	}
 	u := &limitedUpload{done: ctx.Err, file: f, hash: sha256.New(), remaining: a.maxBytes}
+	if ctx.Err() != nil {
+		_ = f.Close()
+
+		return ErrUnavailable
+	}
 	err = a.render(ctx, e, u)
 	if err != nil || u.err != nil || f.Sync() != nil {
 		_ = f.Close()

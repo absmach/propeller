@@ -143,8 +143,11 @@ returning bytes and rechecks permission before release. Never expose paths,
 temporary objects or a public bucket URL.
 
 Exclusive creation holds a row lock on the unexpired temporary reservation.
-If cleanup got there first, creation stops before opening the file. The
-adapter releases the lock before rendering or calling application code.
+If cleanup got there first, creation stops before opening the file. Use the
+execution database's pgx stdlib driver. Its native transaction applies the
+caller deadline to each database operation and keeps the lock across the
+synchronous filesystem open even if cancellation arrives during creation.
+The adapter releases the lock and checks cancellation before rendering.
 
 Run `Cleanup(ctx, limit)` periodically with a batch of 1 to 64. Abandoned
 uploads become eligible after ten minutes. A database claim makes an orphan
@@ -171,7 +174,9 @@ retrying mail.
 `NewWebhook(db, cfg, endpoint, file)` fixes the webhook. Use nil for no file.
 Both use a dedicated TLS transport, optional private CA roots, no environment
 proxy, no cookies, no redirect following, no automatic decompression and no
-connection reuse. Restrict egress and DNS to the approved gateway. Supply a
+connection reuse. Each request gives DNS, TCP and the TLS handshake one
+shared deadline, including any shorter caller budget. Restrict egress and
+DNS to the approved gateway. Supply a
 scoped bearer token from trusted secret storage. Do not put credentials in a
 URL or log configuration, raw bodies, receipts, effects or authorization errors.
 
