@@ -39,5 +39,5 @@ hal
 **/*.d/proxy.toml
 **/*.d/proplet-*.toml
 **/*.d/coordinator.toml
-.propeller-*
+**/.propeller-*
 **/config.toml

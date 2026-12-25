@@ -79,3 +79,16 @@ func TestRejectLegacyAndUntrustedInventory(t *testing.T) {
 	_, err = lockDeployment(file)
 	require.Error(t, err)
 }
+
+func TestAddDoesNotResumePendingCredentialChange(t *testing.T) {
+	t.Parallel()
+	opts := provisionOptions{total: 2}
+	for _, phase := range []string{rotate, revoke} {
+		for _, command := range []string{"add-proxy", "add-proplets"} {
+			d := inventory{ChannelID: uuid.NewString(), Components: []component{{Label: manager, Phase: phase}}}
+			require.ErrorContains(t, opts.plan(&d, command, nil), "credential change pending")
+			require.Len(t, d.Components, 1)
+			require.Equal(t, phase, d.Components[0].Phase)
+		}
+	}
+}

@@ -7,7 +7,7 @@ import (
 )
 
 func (o *provisionOptions) addProxy() *cobra.Command {
-	return &cobra.Command{Use: "add-proxy", Short: "Ensure the deployment has one Proxy", Args: cobra.NoArgs, RunE: o.run}
+	return &cobra.Command{Use: addProxyCommand, Short: "Ensure the deployment has one Proxy", Args: cobra.NoArgs, RunE: o.run}
 }
 
 func (d *inventory) ensureProxy() {

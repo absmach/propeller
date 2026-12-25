@@ -7,7 +7,7 @@ import (
 )
 
 func (o *provisionOptions) addProplets() *cobra.Command {
-	cmd := &cobra.Command{Use: "add-proplets", Short: "Ensure at least --total numbered Proplet slots", Args: cobra.NoArgs, RunE: o.run}
+	cmd := &cobra.Command{Use: addPropletsCommand, Short: "Ensure at least --total numbered Proplet slots", Args: cobra.NoArgs, RunE: o.run}
 	cmd.Flags().IntVar(&o.total, "total", 0, "Desired total, including existing slots (safe to repeat)")
 
 	return cmd

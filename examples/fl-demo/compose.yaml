@@ -129,6 +129,7 @@ services:
   manager:
     user: "${PROPELLER_UID:-1000}:${PROPELLER_GID:-1000}"
     volumes:
+      - propeller-fl-manager-data:/tmp
       - type: bind
         source: ./fl.toml.d/manager.toml
         target: /config.toml
@@ -146,6 +147,8 @@ services:
     image: propeller-manager:local
     networks: [propeller-base-net]
     environment:
+      MANAGER_STORAGE_TYPE: badger
+      MANAGER_BADGER_PATH: /tmp/badger
       MANAGER_LOG_LEVEL: ${MANAGER_LOG_LEVEL:-info}
       MANAGER_INSTANCE_ID: ${MANAGER_INSTANCE_ID:-}
       MANAGER_MQTT_ADDRESS: ${MANAGER_MQTT_ADDRESS:-tcp://fluxmq-node1:1883}
@@ -292,6 +295,7 @@ services:
 # ============================================================================
 
 volumes:
+  propeller-fl-manager-data:
   fl-models:
   fl-datasets:
   local-registry-data:

@@ -186,11 +186,20 @@ The operator can rerun the same command with the same inventory.
 
 ## Step 5: Recreate Services After Provisioning
 
-Recreate the containers after rotation so each bind mount sees the new file.
 Build the demo from source on first start.
 
 ```bash
-docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-file docker/.env up -d --build --force-recreate manager coordinator-http proplet proplet-2 proplet-3 proxy
+docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-file docker/.env up -d --build
+```
+
+The demo Manager stores tasks in the project’s named Badger volume.
+The coordinator keeps rounds in memory. Finish active rounds and save their
+results before rotating a coordinator key or recreating the coordinator.
+For a key rotation, recreate only the affected service so its bind mount
+picks up the replacement file. For example, after rotating `proplet-2`:
+
+```bash
+docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-file docker/.env up -d --no-deps --force-recreate proplet-2
 ```
 
 ### Verify Services Are Running

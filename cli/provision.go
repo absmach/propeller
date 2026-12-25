@@ -21,12 +21,14 @@ func SetAtomSDK(s atomsdk.SDK) {
 }
 
 const (
-	provision = "provision"
-	manager   = "manager"
-	proxy     = "proxy"
-	proplet   = "proplet"
-	rotate    = "rotate"
-	revoke    = "revoke"
+	provision          = "provision"
+	addProxyCommand    = "add-proxy"
+	addPropletsCommand = "add-proplets"
+	manager            = "manager"
+	proxy              = "proxy"
+	proplet            = "proplet"
+	rotate             = "rotate"
+	revoke             = "revoke"
 )
 
 type provisionOptions struct {
@@ -158,14 +160,26 @@ func (o *provisionOptions) initial() (*inventory, error) {
 }
 
 func (o *provisionOptions) plan(d *inventory, command string, args []string) error {
+	if command == addProxyCommand || command == addPropletsCommand {
+		// Additions must never complete a different operator's pending
+		// credential change as a side effect of adding another slot.
+		if d.ChannelID == "" {
+			return errors.New("deployment incomplete, resume with provision first")
+		}
+		for _, c := range d.Components {
+			if c.Phase == rotate || c.Phase == revoke {
+				return errors.New("credential change pending, resume with provision first")
+			}
+		}
+	}
 	switch command {
 	case provision:
 		if o.tenantID != "" && o.tenantID != d.TenantID {
 			return errors.New("inventory belongs to a different tenant")
 		}
-	case "add-proxy":
+	case addProxyCommand:
 		d.ensureProxy()
-	case "add-proplets":
+	case addPropletsCommand:
 		if o.total < 1 {
 			return errors.New("supply --total with the desired positive proplet count")
 		}
