@@ -84,14 +84,16 @@ and set `MANAGER_EXECUTION_AUTH_FILE` before enabling durable mode. The flag
 defaults to false. Memory, SQLite, Badger and unknown
 backends reject the opt-in before opening storage. The flag enables the
 storage contracts and protects Manager administration. It starts no source,
-scheduler, worker or delivery loop.
+scheduler, worker or delivery loop by itself. To start the integrated services,
+configure the [Manager execution file](../../manager/engine/README.md).
 
 1. Upgrade one Manager first or run `execution.Migrate(ctx, db)` once before
    starting multiple Managers. Use Propeller's own PostgreSQL database
    (tested on PostgreSQL 15). The factory opens ordinary task storage first.
    The separate `execution_migrations` ledger then applies
    [001_registry.sql](migrations/001_registry.sql) followed by
-   [002_runs.sql](migrations/002_runs.sql). An existing 001 installation
+   [002_runs.sql](migrations/002_runs.sql) and subsequent numbered migrations
+   for schedules and sources. An existing 001 installation
    keeps its verified versions. An error stops startup.
 2. Share `repos.ExecutionDB` with `NewPostgresRegistry` and adapter
    transactions. Use `repos.Execution` for the [Store interfaces](runs.go).

@@ -12,6 +12,7 @@ services:
     environment:
       MANAGER_STORAGE_TYPE: badger
       MANAGER_DURABLE_EXECUTION: "false"
+      MANAGER_EXECUTION_FILE: !reset null
       MANAGER_EXECUTION_AUTH_FILE: !reset null
       MANAGER_BADGER_PATH: /tmp/badger
       MANAGER_SQLITE_PATH: !reset null

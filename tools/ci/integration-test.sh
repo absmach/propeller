@@ -462,12 +462,15 @@ standalone_store="$(manager_volume)"
 ci_store="$(manager_volume -f docker/compose.propeller.ci.yaml)"
 [[ "$ci_store" != "$standalone_store" ]] || fail "CI and standalone share Manager storage"
 PROPELLER_CONFIG_DIR=/unused/standalone MANAGER_STORAGE_TYPE=postgres \
+    MANAGER_DURABLE_EXECUTION=true MANAGER_EXECUTION_AUTH_FILE=/unused/policy MANAGER_EXECUTION_FILE=/unused/runtime \
     MANAGER_POSTGRES_DB=standalone MANAGER_BADGER_PATH=/unused/store \
     docker compose -f docker/compose.propeller.yaml -f docker/compose.propeller.ci.yaml \
         --env-file docker/.env config --format json |
     jq -e --arg dir "$REPO_ROOT/docker/.propeller-ci.toml.d/" '
         (.services.manager.environment | .MANAGER_STORAGE_TYPE == "badger" and
             .MANAGER_BADGER_PATH == "/tmp/badger" and
+            .MANAGER_DURABLE_EXECUTION == "false" and
+            .MANAGER_EXECUTION_FILE == null and .MANAGER_EXECUTION_AUTH_FILE == null and
             all(keys[]; startswith("MANAGER_POSTGRES_") | not)) and
         all(["manager", "proplet", "proxy"][] as $s | .services[$s].volumes[] |
             select(.type == "bind"); .read_only and (.source | startswith($dir)))

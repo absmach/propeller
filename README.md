@@ -38,6 +38,8 @@ Propeller consists of several key components:
 
 Start with [Atom V2 provisioning, credential rotation and upgrade](docker/atom/README.md) for the current Compose stack.
 
+For opt-in event processing, see [durable execution in Manager](manager/engine/README.md) and the [private operator guide](manager/operator/README.md).
+
 For setup instructions, API references, and usage examples, see the [documentation](https://propeller.absmach.eu/docs).
 
 ## Use Cases

@@ -18,7 +18,7 @@ import (
 type Runner struct {
 	store      execution.Store
 	catalog    catalog
-	registry   execution.Registry
+	registry   Registry
 	dispatcher *dispatch.Dispatcher
 	apply      func(context.Context, execution.Claim) error
 
@@ -68,7 +68,7 @@ func New(db *sql.DB, store execution.Store, deploymentPath string, authorize dis
 // Catalog, Registry and Dispatcher are for trusted Manager adapters. Callers must
 // independently authorize each operation, including reads and cancellation.
 func (r *Runner) Catalog() execution.Catalog       { return r.catalog }
-func (r *Runner) Registry() execution.Registry     { return r.registry }
+func (r *Runner) Registry() Registry               { return r.registry }
 func (r *Runner) Dispatcher() *dispatch.Dispatcher { return r.dispatcher }
 func (r *Runner) Tenants() []string                { return slices.Clone(r.tenants) }
 

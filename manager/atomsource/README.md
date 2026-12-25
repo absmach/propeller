@@ -1,7 +1,7 @@
 # Atom V2 source for Manager
 
-The opt-in service reads application configuration and pending commands. It
-does not start from the Manager binary yet. The composition root (#337) must
+The opt-in service reads application configuration and pending commands. Use the
+[Manager execution file](../engine/README.md) to start it. Embedders must
 run [execution migrations](../../pkg/execution/README.md) through 004, load
 [authority](../../pkg/execution/authz/README.md), and construct a registry
 with the reviewed catalog and authenticated worker readiness. Use one
@@ -172,7 +172,7 @@ wait, including when resuming a paused binding. Assign and BeginAction
 lock the trigger and attempt before comparing the exact dispatch time
 with both leases. Run insertion checks eligibility after loading the pinned
 version. Before sending invocation bytes on a new TLS connection, the
-dispatcher checks the assigned attempt,
+dispatcher reauthorizes the placement and checks the assigned attempt,
 worker, cancellation state and source lease in one database snapshot.
 The scheduler checks
 ActiveInTx before accepting an occurrence. A known failure closes the

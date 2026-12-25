@@ -229,7 +229,15 @@ func (s *service) Change(ctx context.Context, id, action string, c operations.Co
 				return execution.ErrUnapproved
 			}
 
-			return s.cfg.Authority.Authorize(ctx, op, key.Tenant, key.TriggerID)
+			err := s.cfg.Authority.Authorize(ctx, op, key.Tenant, key.TriggerID)
+			switch {
+			case errors.Is(err, authz.ErrUnauthorized):
+				return errors.Join(execution.ErrUnapproved, err)
+			case errors.Is(err, authz.ErrUnavailable):
+				return errors.Join(execution.ErrApprovalUnavailable, err)
+			default:
+				return err
+			}
 		})
 	}
 	var st execution.Status

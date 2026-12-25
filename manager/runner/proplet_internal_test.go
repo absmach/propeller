@@ -64,14 +64,22 @@ func TestProplet(t *testing.T) {
 	r, err := New(db, store, save(t, dir, cfg), authorize, apply)
 	require.NoError(t, err)
 	write(t, dir, "code.wasm", []byte("replaced after construction"))
+	_, known := r.Dispatcher().ReadyWorkers("tenant-a")
+	require.False(t, known)
 	s := publish(t, r.Registry(), cfg)
+	ready, known := r.Dispatcher().ReadyWorkers("tenant-a")
+	require.True(t, known)
+	require.EqualValues(t, 1, ready)
+	_, known = r.Dispatcher().ReadyWorkers("foreign")
+	require.False(t, known)
 	id := accept(t, store, s, "event")
 	stop := start(t, r)
 	completed := waitFor(t, store, id, execution.Succeeded)
 	require.Equal(t, id, accept(t, store, s, "event"))
 	stop()
 	require.Equal(t, execution.ActionConfirmed, completed.Action.State)
-	require.Equal(t, int32(2), checks.Load())
+	// Before placement, after readiness and after opening the invocation connection.
+	require.Equal(t, int32(3), checks.Load())
 	require.Equal(t, int32(1), actions.Load())
 	attempts, err := store.Attempts(t.Context(), id, 0, execution.MaxBatch)
 	require.NoError(t, err)
@@ -154,7 +162,12 @@ func TestInterruptAfterGrantWithdrawal(t *testing.T) {
 	restart, err := New(db, store, save(t, dir, cfg), deny, refuse)
 	require.NoError(t, err)
 	require.NoError(t, restart.Dispatcher().Cancel(ctx, id, batch[0].Generation))
-	require.Error(t, <-done)
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("withdrawal did not interrupt computation before its two-second deadline")
+	}
 	run, err := store.Get(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, execution.Canceled, run.State)

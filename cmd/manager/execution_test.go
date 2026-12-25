@@ -25,3 +25,12 @@ func TestExecutionRequiresPrivateListenerAndAuthority(t *testing.T) {
 		require.ErrorContains(t, err, "authority")
 	}
 }
+
+func TestExecutionFileRequiresDurableMode(t *testing.T) {
+	t.Setenv("MANAGER_DURABLE_EXECUTION", "false")
+	_, err := loadSettings(t.Context(), config{ExecutionFile: "runtime.json"})
+	require.ErrorContains(t, err, "requires durable execution")
+	s, err := loadSettings(t.Context(), config{})
+	require.NoError(t, err)
+	require.Nil(t, s.authority)
+}

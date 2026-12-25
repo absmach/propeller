@@ -274,7 +274,7 @@ func TestCancellationSurvivesRestart(t *testing.T) {
 
 func TestTemporaryAuthorityOutage(t *testing.T) {
 	t.Parallel()
-	for _, failAt := range []int{1, 2} {
+	for _, failAt := range []int{1, 2, 3} {
 		var calls atomic.Int32
 		d := manager(t, database(t), worker(t, "worker-a", func(r request, _ []byte) (reply, []byte) {
 			if r.Method == invoke {

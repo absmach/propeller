@@ -2,18 +2,34 @@ package runner
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
 
 	"github.com/absmach/propeller/pkg/execution"
 )
 
+// Registry also supports installation of a snapshot after an authorized
+// Atom refresh. The regular registry and the source share the same scope.
+type Registry interface {
+	execution.Registry
+	PrepareAtom(ctx context.Context, snapshot execution.Snapshot) (func(context.Context, *sql.Tx) error, error)
+}
+
 // Save already checks the deployment catalog before making changes. The
 // other registry methods can access persisted rows without that lookup.
 type scopedRegistry struct {
-	execution.Registry
+	Registry
 
 	tenants []string
+}
+
+func (s scopedRegistry) PrepareAtom(ctx context.Context, snapshot execution.Snapshot) (func(context.Context, *sql.Tx) error, error) {
+	if !slices.Contains(s.tenants, snapshot.Trigger.Tenant) {
+		return nil, execution.ErrUnapproved
+	}
+
+	return s.Registry.PrepareAtom(ctx, snapshot)
 }
 
 func (s scopedRegistry) Activate(ctx context.Context, key execution.Key, generation, revision int64) (execution.Status, error) {
