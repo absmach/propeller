@@ -16,6 +16,7 @@ import (
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"github.com/gorilla/mux"
+	"github.com/pelletier/go-toml"
 )
 
 type RoundState struct {
@@ -71,6 +72,7 @@ var (
 	aggregatorURL    string
 	mqttClient       mqtt.Client
 	mqttEnabled      bool
+	roundTopic       = "fl/rounds/next"
 )
 
 func main() {
@@ -102,11 +104,26 @@ func main() {
 		mqttBroker = "tcp://fluxmq-node1:1883"
 	}
 	mqttClientID := os.Getenv("MQTT_ENTITY_ID")
-	if mqttClientID == "" {
-		log.Fatal("MQTT_ENTITY_ID environment variable is required and must be a Propeller entity ID")
-	}
 	mqttUsername := os.Getenv("MQTT_USERNAME")
 	mqttPassword := os.Getenv("MQTT_PASSWORD")
+	if file := os.Getenv("MQTT_CONFIG"); file != "" {
+		cfg, err := toml.LoadFile(file)
+		if err != nil {
+			log.Fatal("Cannot read coordinator broker config")
+		}
+		mqttClientID, _ = cfg.Get("coordinator.entity_id").(string)
+		mqttUsername = mqttClientID
+		mqttPassword, _ = cfg.Get("coordinator.api_key").(string)
+		tenant, _ := cfg.Get("coordinator.tenant_id").(string)
+		channel, _ := cfg.Get("coordinator.channel_id").(string)
+		if tenant == "" || channel == "" || mqttPassword == "" {
+			log.Fatal("Incomplete coordinator broker config")
+		}
+		roundTopic = fmt.Sprintf("m/%s/c/%s/fl/rounds/next", tenant, channel)
+	}
+	if mqttClientID == "" {
+		log.Fatal("Set MQTT_CONFIG or MQTT_ENTITY_ID")
+	}
 
 	if mqttBroker != "" {
 		opts := mqtt.NewClientOptions()
@@ -588,7 +605,7 @@ func aggregateAndAdvance(round *RoundState) {
 		slog.Error("Failed to marshal notification", "error", err)
 	} else {
 		if mqttEnabled && mqttClient != nil && mqttClient.IsConnected() {
-			topic := "fl/rounds/next"
+			topic := roundTopic
 			token := mqttClient.Publish(topic, 1, false, notificationJSON)
 			if token.Wait() && token.Error() != nil {
 				slog.Error("Failed to publish round completion notification", "error", token.Error())

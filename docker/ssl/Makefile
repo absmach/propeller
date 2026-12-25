@@ -8,7 +8,7 @@ OU_CRT ?= propeller_crt
 EA ?= propeller@absmach.eu
 CN_CA ?= Propeller_Self_Signed_CA
 CN_SRV ?= localhost
-CLIENT_SECRET ?= "" # e.g. 8f65ed04-0770-4ce4-a291-6d1bf2000f4d
+CLIENT_ENTITY_ID ?= # e.g. 8f65ed04-0770-4ce4-a291-6d1bf2000f4d
 CRT_FILE_NAME ?= proplet
 COAP_DTLS_SERVER_CONF_FILE_NAME=coap-server.conf
 COAP_DTLS_SERVER_CN=coap
@@ -102,7 +102,7 @@ It can be downloaded from $(DOWNLOAD_URL).
 
 etc, etc.
 endef
-all: clean_certs ca server_cert client_cert coap_dtls_certs atom_grpc_certs
+all: clean_certs ca server_cert coap_dtls_certs atom_grpc_certs $(if $(CLIENT_ENTITY_ID),client_cert)
 
 $(CRT_LOCATION):
 	mkdir -p $@
@@ -131,9 +131,10 @@ server_cert:
 	rm $(CRT_LOCATION)/propeller-server.csr $(CRT_LOCATION)/propeller-server.san
 
 client_cert:
+	@printf '%s\n' "$(CLIENT_ENTITY_ID)" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$$' || { echo "Set CLIENT_ENTITY_ID to an Atom UUID"; exit 1; }
 	# Create propeller client key and CSR.
 	openssl req -new -sha256 -newkey rsa:4096 -nodes -keyout $(CRT_LOCATION)/$(CRT_FILE_NAME).key \
-				-out $(CRT_LOCATION)/$(CRT_FILE_NAME).csr -subj "/CN=$(CLIENT_SECRET)/O=$(O)/OU=$(OU_CRT)/emailAddress=$(EA)"
+				-out $(CRT_LOCATION)/$(CRT_FILE_NAME).csr -subj "/CN=$(CLIENT_ENTITY_ID)/O=$(O)/OU=$(OU_CRT)/emailAddress=$(EA)"
 
 	# Sign client CSR.
 	openssl x509 -req -days 730 -in $(CRT_LOCATION)/$(CRT_FILE_NAME).csr -CA $(CRT_LOCATION)/ca.crt -CAkey $(CRT_LOCATION)/ca.key -CAcreateserial -out $(CRT_LOCATION)/$(CRT_FILE_NAME).crt
@@ -162,10 +163,7 @@ define gen_cert
 		-extfile $(CRT_LOCATION)/$(1).conf \
 		-extensions v3_req
 
-	# The key is bind-mounted read-only into non-root containers (Atom runs as
-	# its own "atom" user), so it must be world-readable for the process to load
-	# it. These are self-signed development certificates.
-	chmod 0644 $(CRT_LOCATION)/$(1).key
+	chmod 0600 $(CRT_LOCATION)/$(1).key
 
 	rm -rf $(CRT_LOCATION)/$(1).csr $(CRT_LOCATION)/$(1).conf
 endef

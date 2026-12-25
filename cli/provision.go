@@ -1,405 +1,273 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
-	"strings"
 
-	"github.com/0x6flab/namegenerator"
 	"github.com/absmach/propeller/pkg/atomsdk"
 	"github.com/charmbracelet/huh"
+	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 )
 
-var (
-	errFailedToCreateToken      = errors.New("failed to create access token")
-	errFailedToCreateTenant     = errors.New("failed to create tenant")
-	errFailedChannelCreation    = errors.New("failed to create channel")
-	errFailedEntityCreation     = errors.New("failed to create entity")
-	errFailedSharedKeyCreation  = errors.New("failed to create shared key")
-	errFailedConnectionCreation = errors.New("failed to create connection")
-
-	atomSDK  atomsdk.SDK
-	namegen  = namegenerator.NewGenerator()
-	fileName = "config.toml"
-)
-
-// Environment variables that let `provision` run without the interactive form,
-// for CI and other unattended callers. Setting both credentials switches the
-// command to the non-interactive path; every other input is optional and falls
-// back to the same auto-generated name the form would have used.
-const (
-	envAtomIdentifier = "PROPELLER_ATOM_IDENTIFIER"
-	envAtomSecret     = "PROPELLER_ATOM_SECRET"
-	envTenantName     = "PROPELLER_TENANT_NAME"
-	envManagerName    = "PROPELLER_MANAGER_ENTITY_NAME"
-	envPropletCount   = "PROPELLER_PROPLET_COUNT"
-	envProxyName      = "PROPELLER_PROXY_ENTITY_NAME"
-	envChannelName    = "PROPELLER_CHANNEL_NAME"
-)
-
-// filePermission is world-readable because config.toml is bind-mounted into
-// the proplet container, which reads it as a fixed non-root user (uid 999)
-// that will not match whoever ran `provision` on the host.
-const filePermission = 0o644
+var atomSDK atomsdk.SDK
 
 func SetAtomSDK(s atomsdk.SDK) {
 	atomSDK = s
 }
 
-// provisionInput is the resolved set of answers `provision` needs. The
-// interactive form fills it field by field; the non-interactive path fills it
-// from the environment. Either way provisionResources does the actual work, so
-// both paths create identical Atom state.
-type provisionInput struct {
-	identifier  string
-	secret      string
-	tenantName  string
-	managerName string
-	numProplets int
-	proxyName   string
-	channelName string
-}
+const (
+	provision          = "provision"
+	addProxyCommand    = "add-proxy"
+	addPropletsCommand = "add-proplets"
+	manager            = "manager"
+	proxy              = "proxy"
+	proplet            = "proplet"
+	rotate             = "rotate"
+	revoke             = "revoke"
+)
 
-// provisionResult carries the identifiers and keys written to config.toml.
-type provisionResult struct {
+type provisionOptions struct {
+	file            string
+	withoutProxy    bool
+	withCoordinator bool
+	total           int
 	tenantID        string
-	managerEntityID string
-	managerAPIKey   string
-	proplets        []propletCreds
-	proxyEntityID   string
-	proxyAPIKey     string
-	channelID       string
-}
-
-var provisionCmd = &cobra.Command{
-	Use:   "provision",
-	Short: "Provision resources",
-	Long: `Provision necessary Atom resources for Propeller operation.
-
-Runs an interactive form by default. Set ` + envAtomIdentifier + ` and ` + envAtomSecret + ` to
-provision non-interactively; see the PROPELLER_* variables for the
-remaining optional inputs.`,
-	Run: func(cmd *cobra.Command, args []string) {
-		input, ok, err := provisioningInputFromEnv()
-		if err != nil {
-			logErrorCmd(*cmd, err)
-
-			return
-		}
-
-		if !ok {
-			if input, err = promptProvisioning(); err != nil {
-				logErrorCmd(*cmd, fmt.Errorf("provisioning failed: %w", err))
-
-				return
-			}
-		}
-
-		result, err := provisionResources(cmd.Context(), input)
-		if err != nil {
-			logErrorCmd(*cmd, fmt.Errorf("provisioning failed: %w", err))
-
-			return
-		}
-
-		if err := writeConfigFile(fileName, []byte(renderConfig(result))); err != nil {
-			logErrorCmd(*cmd, fmt.Errorf("%w: %s", errFailedToWriteConfig, err.Error()))
-
-			return
-		}
-
-		logSuccessCmd(*cmd, fmt.Sprintf("Successfully created %s file", fileName))
-	},
-}
-
-// provisioningInputFromEnv resolves the provisioning inputs from the
-// environment. ok is false when no credentials are configured, signalling the
-// caller to fall back to the interactive form.
-func provisioningInputFromEnv() (provisionInput, bool, error) {
-	var input provisionInput
-
-	identifier, secret := os.Getenv(envAtomIdentifier), os.Getenv(envAtomSecret)
-
-	switch {
-	case identifier == "" && secret == "":
-		return input, false, nil
-	case identifier == "" || secret == "":
-		return input, false, fmt.Errorf(
-			"both %s and %s must be set to provision non-interactively", envAtomIdentifier, envAtomSecret)
-	}
-
-	input = provisionInput{
-		identifier:  identifier,
-		secret:      secret,
-		tenantName:  os.Getenv(envTenantName),
-		managerName: os.Getenv(envManagerName),
-		proxyName:   os.Getenv(envProxyName),
-		channelName: os.Getenv(envChannelName),
-		numProplets: 1,
-	}
-
-	if raw := os.Getenv(envPropletCount); raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil || n < 1 {
-			return provisionInput{}, false, fmt.Errorf("%s must be a positive integer", envPropletCount)
-		}
-
-		input.numProplets = n
-	}
-
-	return input, true, nil
-}
-
-// promptProvisioning collects the provisioning inputs interactively. The
-// fields only collect and validate values — the Atom calls happen once, in
-// provisionResources, after the form is submitted.
-func promptProvisioning() (provisionInput, error) {
-	var (
-		input          provisionInput
-		numPropletsStr string
-	)
-
-	form := huh.NewForm(
-		huh.NewGroup(
-			huh.NewInput().
-				Title("Enter your Atom username (or email)?").
-				Value(&input.identifier).
-				Validate(func(str string) error {
-					if str == "" {
-						return errors.New("username is required")
-					}
-
-					return nil
-				}),
-			huh.NewInput().
-				Title("Enter your password").
-				EchoMode(huh.EchoModePassword).
-				Value(&input.secret).
-				Validate(func(str string) error {
-					if str == "" {
-						return errors.New("password is required")
-					}
-
-					return nil
-				}),
-		),
-		huh.NewGroup(
-			huh.NewInput().
-				Title("Enter tenant name (leave empty to auto generate)").
-				Value(&input.tenantName),
-		),
-		huh.NewGroup(
-			huh.NewInput().
-				Title("Enter manager entity name (leave empty to auto generate)").
-				Value(&input.managerName),
-		),
-		huh.NewGroup(
-			huh.NewInput().
-				Title("Enter number of proplets to create (default: 1)").
-				Value(&numPropletsStr).
-				Validate(func(str string) error {
-					if str == "" {
-						input.numProplets = 1
-
-						return nil
-					}
-
-					n, err := strconv.Atoi(str)
-					if err != nil || n < 1 {
-						return errors.New("number of proplets must be a positive integer")
-					}
-
-					input.numProplets = n
-
-					return nil
-				}),
-		),
-		huh.NewGroup(
-			huh.NewInput().
-				Title("Enter proxy entity name (leave empty to auto generate)").
-				Value(&input.proxyName),
-		),
-		huh.NewGroup(
-			huh.NewInput().
-				Title("Enter channel name (leave empty to auto generate)").
-				Value(&input.channelName),
-		),
-	)
-
-	if err := form.Run(); err != nil {
-		return input, err
-	}
-
-	return input, nil
-}
-
-// provisionResources creates the tenant, the manager/proplet/proxy service
-// entities with their shared keys, the channel, and the entity↔channel
-// connections. Empty names are auto-generated, matching the form's "leave
-// empty to auto generate" prompts.
-func provisionResources(ctx context.Context, input provisionInput) (provisionResult, error) {
-	var result provisionResult
-
-	token, err := atomSDK.Login(ctx, input.identifier, input.secret)
-	if err != nil {
-		return result, fmt.Errorf("%w: %s", errFailedToCreateToken, err.Error())
-	}
-
-	if input.tenantName == "" {
-		input.tenantName = namegen.Generate()
-	}
-
-	result.tenantID, err = atomSDK.EnsureTenant(ctx, input.tenantName, token)
-	if err != nil {
-		return result, fmt.Errorf("%w: %s", errFailedToCreateTenant, err.Error())
-	}
-
-	if input.managerName == "" {
-		input.managerName = namegen.Generate()
-	}
-
-	result.managerEntityID, err = atomSDK.CreateServiceEntity(ctx, input.managerName, result.tenantID, token)
-	if err != nil {
-		return result, fmt.Errorf("%w: %s", errFailedEntityCreation, err.Error())
-	}
-
-	result.managerAPIKey, err = atomSDK.CreateSharedKey(ctx, result.managerEntityID, "manager-mqtt", token)
-	if err != nil {
-		return result, fmt.Errorf("%w: %s", errFailedSharedKeyCreation, err.Error())
-	}
-
-	if input.numProplets < 1 {
-		input.numProplets = 1
-	}
-
-	result.proplets = make([]propletCreds, input.numProplets)
-	for i := range input.numProplets {
-		eid, err := atomSDK.CreateServiceEntity(ctx, namegen.Generate(), result.tenantID, token)
-		if err != nil {
-			return result, fmt.Errorf("%w: %s", errFailedEntityCreation, err.Error())
-		}
-
-		key, err := atomSDK.CreateSharedKey(ctx, eid, "proplet-mqtt", token)
-		if err != nil {
-			return result, fmt.Errorf("%w: %s", errFailedSharedKeyCreation, err.Error())
-		}
-
-		result.proplets[i] = propletCreds{EntityID: eid, APIKey: key}
-	}
-
-	if input.proxyName == "" {
-		input.proxyName = namegen.Generate()
-	}
-
-	result.proxyEntityID, err = atomSDK.CreateServiceEntity(ctx, input.proxyName, result.tenantID, token)
-	if err != nil {
-		return result, fmt.Errorf("%w: %s", errFailedEntityCreation, err.Error())
-	}
-
-	result.proxyAPIKey, err = atomSDK.CreateSharedKey(ctx, result.proxyEntityID, "proxy-mqtt", token)
-	if err != nil {
-		return result, fmt.Errorf("%w: %s", errFailedSharedKeyCreation, err.Error())
-	}
-
-	if input.channelName == "" {
-		input.channelName = namegen.Generate()
-	}
-
-	result.channelID, err = atomSDK.CreateResource(ctx, input.channelName, result.tenantID, token)
-	if err != nil {
-		return result, fmt.Errorf("%w: %s", errFailedChannelCreation, err.Error())
-	}
-
-	for _, pc := range append([]propletCreds{
-		{EntityID: result.managerEntityID},
-		{EntityID: result.proxyEntityID},
-	}, result.proplets...) {
-		if err := atomSDK.Connect(ctx, pc.EntityID, result.channelID, result.tenantID, token); err != nil {
-			return result, fmt.Errorf("%w: %s", errFailedConnectionCreation, err.Error())
-		}
-	}
-
-	return result, nil
-}
-
-// renderConfig builds the config.toml contents from a provisioning result. A
-// single proplet gets the plain [proplet] section name; multiple proplets are
-// numbered from 1.
-func renderConfig(result provisionResult) string {
-	var configContent strings.Builder
-
-	fmt.Fprintf(&configContent, `# Propeller Configuration
-# Each identity is an Atom entity of kind "service", profile "Service Account".
-
-[manager]
-tenant_id = "%s"
-entity_id = "%s"
-api_key = "%s"
-channel_id = "%s"
-`,
-		result.tenantID,
-		result.managerEntityID,
-		result.managerAPIKey,
-		result.channelID,
-	)
-
-	for i, pc := range result.proplets {
-		sectionName := "[proplet]"
-		if len(result.proplets) > 1 {
-			sectionName = fmt.Sprintf("[proplet%d]", i+1)
-		}
-
-		fmt.Fprintf(&configContent, `
-%s
-tenant_id = "%s"
-entity_id = "%s"
-api_key = "%s"
-channel_id = "%s"
-`,
-			sectionName,
-			result.tenantID,
-			pc.EntityID,
-			pc.APIKey,
-			result.channelID,
-		)
-	}
-
-	fmt.Fprintf(&configContent, `
-[proxy]
-tenant_id = "%s"
-entity_id = "%s"
-api_key = "%s"
-channel_id = "%s"
-`,
-		result.tenantID,
-		result.proxyEntityID,
-		result.proxyAPIKey,
-		result.channelID,
-	)
-
-	return configContent.String()
-}
-
-type propletCreds struct {
-	EntityID string
-	APIKey   string
+	retryIssuance   string
 }
 
 func NewProvisionCmd() *cobra.Command {
-	provisionCmd.PersistentFlags().StringVarP(
-		&fileName,
-		"file-name",
-		"f",
-		fileName,
-		"The name of the file to create",
-	)
+	opts := new(provisionOptions)
+	cmd := &cobra.Command{
+		Use: provision, Short: "Create or resume an Atom V2 deployment",
+		Long: `Create an Atom V2 tenant, control channel and dedicated MQTT accounts.
+Set PROPELLER_ATOM_IDENTIFIER and PROPELLER_ATOM_SECRET for unattended operation.
+The inventory is for the operator. Mount only one file from <inventory>.d per service.`,
+		Args: cobra.NoArgs, RunE: opts.run,
+	}
+	cmd.PersistentFlags().StringVarP(&opts.file, "file-name", "f", "config.toml", "Operator inventory")
+	cmd.Flags().BoolVar(&opts.withoutProxy, "without-proxy", false, "Provision the Proxy later with add-proxy")
+	cmd.Flags().BoolVar(&opts.withCoordinator, "with-coordinator", false, "Include a dedicated FL demo coordinator account")
+	cmd.Flags().StringVar(&opts.retryIssuance, "retry-issuance", "", "Retry one slot after verifying its outstanding Atom request failed without issuing a key")
+	cmd.Flags().StringVar(&opts.tenantID, "tenant-id", "", "Use this existing Atom tenant UUID")
+	cmd.AddCommand(opts.addProplets(), opts.addProxy())
+	for _, action := range []string{rotate, revoke} {
+		cmd.AddCommand(&cobra.Command{Use: action + " <manager|proxy|proplet-N|coordinator>", Short: action + " one broker credential", Args: cobra.ExactArgs(1), RunE: opts.run})
+	}
 
-	provisionCmd.AddCommand(addPropletsCmd)
-	provisionCmd.AddCommand(addProxyCmd)
+	return cmd
+}
 
-	return provisionCmd
+func loginOperator(ctx context.Context) (*atomsdk.Session, error) {
+	id, secret := os.Getenv("PROPELLER_ATOM_IDENTIFIER"), os.Getenv("PROPELLER_ATOM_SECRET")
+	if id == "" && secret == "" {
+		form := huh.NewForm(huh.NewGroup(
+			huh.NewInput().Title("Atom operator username or email").Value(&id),
+			huh.NewInput().Title("Atom password").EchoMode(huh.EchoModePassword).Value(&secret),
+		))
+		if err := form.Run(); err != nil {
+			return nil, err
+		}
+	}
+	if id == "" || secret == "" {
+		return nil, errors.New("supply both PROPELLER_ATOM_IDENTIFIER and PROPELLER_ATOM_SECRET")
+	}
+
+	return atomSDK.Login(ctx, id, secret)
+}
+
+func (o *provisionOptions) run(cmd *cobra.Command, args []string) error {
+	cmd.SilenceUsage = true
+	lock, err := lockDeployment(o.file)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	d, err := readInventory(o.file)
+	if errors.Is(err, os.ErrNotExist) && cmd.Name() == provision {
+		d, err = o.initial()
+	}
+	if err != nil {
+		return err
+	}
+	var previous component
+	if cmd.Name() == rotate {
+		if c := d.find(args[0]); c != nil {
+			previous = *c
+		}
+	}
+	if err := o.plan(d, cmd.Name(), args); err != nil {
+		return err
+	}
+	session, err := loginOperator(cmd.Context())
+	if err != nil {
+		return err
+	}
+	// Only a resumed rotation may adopt an already-issued replacement.
+	// Check the previous state before recording a new rotation intent.
+	if previous.Phase == ready {
+		keys, err := session.ActiveKeys(cmd.Context(), previous.EntityID)
+		if err != nil {
+			return err
+		}
+		if _, err := previous.candidate(keys); err != nil {
+			return err
+		}
+		if err := session.CheckChannelAccess(cmd.Context(), d.TenantID, d.ChannelID, previous.EntityID, true); err != nil {
+			return fmt.Errorf("%s: %w", previous.Label, err)
+		}
+	}
+	// Persist all IDs and pending changes before any mutation.
+	if err := d.save(o.file); err != nil {
+		return err
+	}
+	if err := d.apply(cmd.Context(), session, o.file, cmd.Name(), args, o.retryIssuance); err != nil {
+		return err
+	}
+	logSuccessCmd(*cmd, "Atom V2 inventory updated. Recreate affected services to reload their MQTT credentials.")
+
+	return nil
+}
+
+func (o *provisionOptions) initial() (*inventory, error) {
+	entries, err := os.ReadDir(o.file + ".d")
+	if err != nil {
+		return nil, err
+	}
+	if len(entries) > 0 {
+		return nil, errors.New("private files exist without an inventory, restore the matching inventory first")
+	}
+	count, err := strconv.Atoi(cmp.Or(os.Getenv("PROPELLER_PROPLET_COUNT"), "1"))
+	if err != nil || count < 1 {
+		return nil, errors.New("PROPELLER_PROPLET_COUNT must be a positive integer")
+	}
+	d := &inventory{Version: 2, Deployment: uuid.NewString(), TenantID: o.tenantID, ChannelName: cmp.Or(os.Getenv("PROPELLER_CHANNEL_NAME"), "propeller")}
+	if d.TenantID == "" {
+		d.TenantID = uuid.NewString()
+		d.TenantName = cmp.Or(os.Getenv("PROPELLER_TENANT_NAME"), "propeller-"+d.Deployment)
+	} else if uuid.Validate(d.TenantID) != nil {
+		return nil, errors.New("invalid tenant UUID")
+	}
+	d.add(manager, os.Getenv("PROPELLER_MANAGER_ENTITY_NAME"))
+	d.ensureProplets(count)
+	if o.withCoordinator {
+		d.add("coordinator", "")
+	}
+	if !o.withoutProxy {
+		d.ensureProxy()
+	}
+
+	return d, nil
+}
+
+func (o *provisionOptions) plan(d *inventory, command string, args []string) error {
+	if command == addProxyCommand || command == addPropletsCommand {
+		// Additions must never complete a different operator's pending
+		// credential change as a side effect of adding another slot.
+		if d.ChannelID == "" {
+			return errors.New("deployment incomplete, resume with provision first")
+		}
+		for _, c := range d.Components {
+			if c.Phase == rotate || c.Phase == revoke {
+				return errors.New("credential change pending, resume with provision first")
+			}
+		}
+	}
+	switch command {
+	case provision:
+		if o.retryIssuance != "" {
+			c := d.find(o.retryIssuance)
+			if c == nil || (c.Phase != pending && c.Phase != rotate) || c.IssueHash == "" {
+				return errors.New("slot has no outstanding key request")
+			}
+		}
+		if o.tenantID != "" && o.tenantID != d.TenantID {
+			return errors.New("inventory belongs to a different tenant")
+		}
+	case addProxyCommand:
+		d.ensureProxy()
+	case addPropletsCommand:
+		if o.total < 1 {
+			return errors.New("supply --total with the desired positive proplet count")
+		}
+		d.ensureProplets(o.total)
+	case rotate, revoke:
+		return d.planCredentialChange(command, args[0])
+	}
+
+	return nil
+}
+
+func (d *inventory) planCredentialChange(command, label string) error {
+	c := d.find(label)
+	if c == nil {
+		return errors.New("component absent from inventory")
+	}
+	if c.Phase == command || (c.Phase == revoked && command == revoke) {
+		return nil
+	}
+	// Withdrawing access can interrupt a rotation. Let the operator
+	// retire both journaled keys without restoring the channel grant.
+	if c.Phase != ready && (command != revoke || c.Phase != rotate) {
+		return errors.New("component revoked or change pending, resume with provision")
+	}
+	c.Phase = command
+
+	return nil
+}
+
+func (d *inventory) apply(ctx context.Context, s *atomsdk.Session, file, command string, args []string, retryIssuance string) error {
+	create := d.ChannelID == "" && d.TenantName != ""
+	if err := s.EnsureTenant(ctx, d.TenantID, d.TenantName, create); err != nil {
+		return err
+	}
+	channel, err := s.EnsureChannel(ctx, d.TenantID, d.Deployment, d.ChannelName, d.ChannelID)
+	if err != nil {
+		return err
+	}
+	if d.ChannelID == "" {
+		d.ChannelID = channel
+		if err := d.save(file); err != nil {
+			return err
+		}
+	}
+	for _, c := range d.selected(command, args, retryIssuance) {
+		if err := d.syncComponent(ctx, s, file, c, retryIssuance == c.Label); err != nil {
+			return fmt.Errorf("%s: %w", c.Label, err)
+		}
+		if err := d.save(file); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (d *inventory) selected(command string, args []string, retryIssuance string) []*component {
+	var slots []*component
+	// Resume pending operations without revisiting the entire ready prefix.
+	// A clean inventory still supports full verification and file restoration.
+	resuming := slices.ContainsFunc(d.Components, func(c component) bool {
+		return c.Phase == pending || c.Phase == rotate || c.Phase == revoke
+	})
+	for i := range d.Components {
+		c := &d.Components[i]
+		if (len(args) > 0 && args[0] != c.Label) || (retryIssuance != "" && retryIssuance != c.Label) {
+			continue
+		}
+		if c.Phase == ready && (resuming || command != provision) {
+			continue
+		}
+		if c.Phase == revoked && command != revoke {
+			continue
+		}
+		slots = append(slots, c)
+	}
+
+	return slots
 }

@@ -3,15 +3,44 @@
 
 name: "propeller"
 
+volumes: !override
+  propeller-manager-ci-data:
+
 services:
   manager:
     image: propeller-ci/manager:latest
+    environment:
+      MANAGER_STORAGE_TYPE: badger
+      MANAGER_BADGER_PATH: /tmp/badger
+      MANAGER_SQLITE_PATH: !reset null
+      MANAGER_POSTGRES_HOST: !reset null
+      MANAGER_POSTGRES_PORT: !reset null
+      MANAGER_POSTGRES_USER: !reset null
+      MANAGER_POSTGRES_PASS: !reset null
+      MANAGER_POSTGRES_DB: !reset null
+      MANAGER_POSTGRES_SSLMODE: !reset null
+    # Keep task state across test restarts without loading a standalone store.
+    volumes:
+      - propeller-manager-ci-data:/tmp
+      - type: bind
+        source: ./.propeller-ci.toml.d/manager.toml
+        target: /config.toml
+        read_only: true
+        bind:
+          create_host_path: false
     pull_policy: never
     healthcheck:
       disable: true
 
   proplet:
     image: propeller-ci/proplet:latest
+    volumes:
+      - type: bind
+        source: ./.propeller-ci.toml.d/proplet-1.toml
+        target: /home/proplet/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
     pull_policy: never
     healthcheck:
       disable: true
@@ -24,6 +53,13 @@ services:
 
   proxy:
     image: propeller-ci/proxy:latest
+    volumes:
+      - type: bind
+        source: ./.propeller-ci.toml.d/proxy.toml
+        target: /config.toml
+        read_only: true
+        bind:
+          create_host_path: false
     pull_policy: never
     healthcheck:
       disable: true

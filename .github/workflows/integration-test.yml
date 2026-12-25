@@ -15,7 +15,8 @@ jobs:
   integration-test:
     name: Verify examples, latent invocation and Proplet restart
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # A cold run builds the pinned Atom V2 image as well as Propeller.
+    timeout-minutes: 90
 
     steps:
       - name: Checkout Code
@@ -76,6 +77,7 @@ jobs:
       - name: Run integration test
         env:
           PROPELLER_CI_SKIP_BUILD: "1"
+          CI_TEST_MANAGER_ROTATION: "1"
         run: tools/ci/integration-test.sh
 
       # The harness emits redacted diagnostics before teardown. Raw service

@@ -447,41 +447,48 @@ fi
 # 2. Start the base services (Atom, FluxMQ, Nginx) and wait for Atom
 # ---------------------------------------------------------------------------
 
+# Use the host owner's UID to read only the per-service 0600 credentials.
+# Keep the inventory with the test database so interrupted runs can resume.
+export PROPELLER_UID="$(id -u)" PROPELLER_GID="$(id -g)"
+export PROPELLER_TENANT_NAME="${CI_TENANT_NAME:-propeller-ci}"
+export CI_ATOM_URL="$ATOM_URL"
+# The inventory changes between standalone and CI. Check the resolved
+# volume names too so an overlay edit cannot replay standalone tasks.
+manager_volume() {
+    docker compose -f docker/compose.propeller.yaml "$@" --env-file docker/.env config --format json |
+        jq -er '.services.manager.volumes[] as $v | select($v.target == "/tmp" and $v.type == "volume") | .volumes[$v.source].name'
+}
+standalone_store="$(manager_volume)"
+ci_store="$(manager_volume -f docker/compose.propeller.ci.yaml)"
+[[ "$ci_store" != "$standalone_store" ]] || fail "CI and standalone share Manager storage"
+PROPELLER_CONFIG_DIR=/unused/standalone MANAGER_STORAGE_TYPE=postgres \
+    MANAGER_POSTGRES_DB=standalone MANAGER_BADGER_PATH=/unused/store \
+    docker compose -f docker/compose.propeller.yaml -f docker/compose.propeller.ci.yaml \
+        --env-file docker/.env config --format json |
+    jq -e --arg dir "$REPO_ROOT/docker/.propeller-ci.toml.d/" '
+        (.services.manager.environment | .MANAGER_STORAGE_TYPE == "badger" and
+            .MANAGER_BADGER_PATH == "/tmp/badger" and
+            all(keys[]; startswith("MANAGER_POSTGRES_") | not)) and
+        all(["manager", "proplet", "proxy"][] as $s | .services[$s].volumes[] |
+            select(.type == "bind"); .read_only and (.source | startswith($dir)))
+    ' >/dev/null || fail "CI must use its own credentials and local Manager store"
+log "Preparing Atom V2"
+bash tools/ci/build-atom-v2.sh
 log "Starting base services"
 make start-base
-wait_for_url "atom" "${ATOM_URL}/health" 240
+wait_for_url "atom" "${ATOM_URL}/health/ready" 240
+
+log "Validating the optional X.509 listener with the deployed nginx modules"
+docker compose -f docker/compose.yaml --env-file docker/.env run --rm --no-deps \
+    -v "$REPO_ROOT/docker/nginx/nginx-x509.conf:/etc/nginx/nginx.conf.template:ro" \
+    --entrypoint /docker-entrypoint.d/entrypoint.sh nginx -t
 
 # ---------------------------------------------------------------------------
-# 3. Provision Atom resources (tenant, entities, channel) -> config.toml
+# 3. Provision the V2 app and issue separate credentials for each service
 # ---------------------------------------------------------------------------
 
-log "Provisioning"
-# Admin credentials come from docker/.env, the single source of truth.
-ATOM_SECRET="$(sed -n 's/^ATOM_ADMIN_SECRET=//p' docker/.env | tail -1)"
-[ -n "$ATOM_SECRET" ] || fail "could not read ATOM_ADMIN_SECRET from docker/.env"
-
-# Start clean: a stale config.toml from a previous local run would mask a
-# failed provisioning.
-CONFIG=config.toml
-rm -f "$CONFIG" docker/config.toml
-
-PROPELLER_ATOM_IDENTIFIER="${CI_ATOM_IDENTIFIER:-admin}" \
-PROPELLER_ATOM_SECRET="${CI_ATOM_SECRET:-$ATOM_SECRET}" \
-PROPELLER_TENANT_NAME="${CI_TENANT_NAME:-propeller-ci}" \
-PROPELLER_PROPLET_COUNT=1 \
-    ./build/cli provision
-
-# The compose file bind-mounts ./docker/config.toml, so copy it there.
-[ -f "$CONFIG" ] || fail "provision did not produce $CONFIG"
-
-for section in manager proplet proxy; do
-    grep -q "^\[${section}\]$" "$CONFIG" || fail "config.toml is missing the [$section] section"
-done
-# One non-empty api_key per service identity.
-api_keys="$(grep -c '^api_key = "[^"]\+"' "$CONFIG" || true)"
-assert_eq "config.toml api_key count" "3" "$api_keys"
-
-cp "$CONFIG" docker/config.toml
+log "Provisioning Atom V2 service accounts and control channel"
+bash tools/ci/provision-v2.sh
 
 # ---------------------------------------------------------------------------
 # 4. Start Propeller and wait for the proplet to register
@@ -533,6 +540,33 @@ addition_task="$(wait_task "$addition_id")"
 assert_result "addition" "$EXPECTED_ADDITION" "$addition_task"
 assert_eq "addition ran on a proplet" "true" \
     "$(jq -r '(.proplet_id // "") != ""' <<<"$addition_task")"
+
+if [ "${CI_TEST_MANAGER_ROTATION:-0}" = 1 ]; then
+    log "Rotating the test Manager credential and verifying stored task recovery"
+    rotated_worker="$(jq -er '.proplet_id' <<<"$addition_task")"
+    bash tools/ci/provision-v2.sh rotate-manager
+    docker compose -f docker/compose.propeller.yaml -f docker/compose.propeller.ci.yaml \
+        --env-file docker/.env up -d --force-recreate --no-deps manager
+    wait_for_url "manager" "${MANAGER_URL}/health" 180
+    wait_for_log_contains propeller-manager "Subscribe to MQTT topic completed successfully" \
+        "manager subscribed after rotation"
+    assert_result "restored addition" "$EXPECTED_ADDITION" "$(json "${MANAGER_URL}/tasks/${addition_id}")"
+    # A persisted heartbeat can already be stale when the Manager returns.
+    # Confirm a new one over the rotated connection before another dispatch.
+    previous_heartbeat="$(json -f "${MANAGER_URL}/proplets" |
+        jq -er --arg id "$rotated_worker" '[.proplets[]? | select(.id == $id) | .last_alive_at][0] // "none"')"
+    heartbeat_deadline=$((SECONDS + 45))
+    until curl -fsS --max-time 3 "${MANAGER_URL}/proplets" |
+        jq -e --arg id "$rotated_worker" --arg previous "$previous_heartbeat" '
+            any(.proplets[]?; .id == $id and .alive == true and
+                (.last_alive_at | type == "string" and . != $previous))
+        ' >/dev/null; do
+        (( SECONDS < heartbeat_deadline )) || fail "no fresh heartbeat after Manager rotation"
+        sleep 1
+    done
+    pass "Manager received a fresh heartbeat after rotation"
+    assert_log_clean propeller-manager
+fi
 
 log "Example: addition-wat (WAT module, base64 upload)"
 # Same example compiled from WebAssembly text, carried inline as base64 in the
@@ -595,6 +629,13 @@ fi
 # current container instance, so the messages from the tasks above are gone
 # once the proplet is recreated.
 # ---------------------------------------------------------------------------
+
+# Clear the live daemon assignment while the original worker is still
+# available. A persistent Manager would otherwise recover it on the new
+# in-process worker, which never hosted this daemon.
+json -f -X POST "${MANAGER_URL}/tasks/${http_server_id}/stop" >/dev/null
+wait_for_log_contains propeller-proplet "Stopping Host runtime app: task_id=${http_server_id}" \
+    "external worker received HTTP daemon stop"
 
 log "Checking service logs (external runtime phase)"
 # The manager's "successfully created proplet" line is not asserted: the

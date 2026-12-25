@@ -1,0 +1,8 @@
+# Example of ONE generated runtime file, config.toml.d/proplet-1.toml.
+# Other workers use the same [proplet] section in their own files.
+# Manager and Proxy use [manager] and [proxy] respectively.
+[proplet]
+tenant_id = "<Atom tenant UUID>"
+channel_id = "<PropellerChannel record UUID>"
+entity_id = "<this service account UUID>"
+api_key = "<this account's MQTT shared key>"

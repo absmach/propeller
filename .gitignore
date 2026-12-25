@@ -30,3 +30,12 @@ docker/addons/certs/openbao/
 
 # Ignore SeaweedFS data directory as it contains runtime-generated data
 docker/data/*
+
+# Private Atom provisioning files
+**/*.toml.d/
+**/*.d/manager.toml
+**/*.d/proxy.toml
+**/*.d/proplet-*.toml
+**/*.d/coordinator.toml
+.propeller-*
+docker/fl.toml
