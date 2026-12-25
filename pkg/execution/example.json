@@ -1,0 +1,39 @@
+{
+  "function": {
+    "id": "threshold-v3",
+    "digest": "sha256:fc857a493a708bba3ca3cf68a26fd3ade8d91dbb6c07b0a65ddfbb340aa73511",
+    "export": "evaluate",
+    "interfaceVersion": "threshold@1.0.0",
+    "inputs": [
+      {"name": "reading", "type": "f64"},
+      {"name": "limit", "type": "f64"}
+    ],
+    "result": "bool",
+    "allowedImports": [],
+    "pool": "reviewed",
+    "limits": {
+      "deadlineMs": 2000,
+      "hostCallMs": 100,
+      "memoryBytes": 16777216,
+      "tableElements": 1024,
+      "instances": 4,
+      "inputBytes": 4096,
+      "resultBytes": 64
+    }
+  },
+  "taskId": "25d00500-f645-4629-a741-380b7d028da9",
+  "trigger": {
+    "tenant": "warehouse-a",
+    "triggerId": "rule-42",
+    "revision": 7,
+    "source": {"type": "stream", "binding": "readings", "channel": "cold-room"},
+    "filter": {"event.unit": "C"},
+    "functionVersion": "threshold-v3",
+    "inputs": {
+      "reading": {"from": "event.temperature"},
+      "limit": {"value": 90}
+    },
+    "onTrue": {"actionTemplate": "open-incident-v1", "outputId": "alarm-1"},
+    "runAs": "rule-evaluator"
+  }
+}
