@@ -918,6 +918,51 @@ func TestProjectionPagination(t *testing.T) {
 	require.Equal(t, "Delivery unconfirmed, checking receipt", rows[step(h.runs[0].RunID, 2, "uncertain")]["message"])
 }
 
+func TestReportGrantErrors(t *testing.T) {
+	a := &application{Tenant: "warehouse", Definition: "energy", dir: t.TempDir(), authority: &authz.Authority{},
+		IDs: map[string]string{"requester": "user", "runner": "service", "recipient": "reader"}}
+	// The meter grant requires a tenant-bound background session.
+	require.ErrorIs(t, a.readPages(t.Context(), first, io.Discard), delivery.ErrDenied)
+	for _, role := range []string{"writer", "checker"} {
+		require.NoError(t, os.WriteFile(filepath.Join(a.dir, role+".token"), []byte(role), 0600))
+	}
+	r := report{application: a}
+	access := delivery.Access{Tenant: a.Tenant, Actor: "user", Principal: "service", Revision: 1,
+		Operation: delivery.Notify, Recipient: mailbox, File: delivery.Reference{MediaType: "application/pdf"}}
+	for _, tc := range []struct {
+		name   string
+		status int
+		want   error
+	}{
+		{"revoked", http.StatusForbidden, delivery.ErrDenied},
+		{"unavailable", http.StatusServiceUnavailable, delivery.ErrUnavailable},
+		{"incomplete", http.StatusOK, delivery.ErrUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			atom := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch req.URL.Path {
+				case "/app/write":
+					w.WriteHeader(http.StatusConflict)
+					return
+				case "/graphql":
+					var grant struct{ Variables map[string]record }
+					if json.NewDecoder(req.Body).Decode(&grant) == nil && grant.Variables["i"]["action"] != "receive" {
+						_, _ = io.WriteString(w, `{"data":{"authzCheck":{"allowed":true}}}`)
+						return
+					}
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, `{}`)
+			}))
+			defer atom.Close()
+			a.URL = atom.URL
+			require.ErrorIs(t, r.authorize(t.Context(), access), tc.want)
+			err := a.append(t.Context(), "Progress", "step", record{"step": "first"})
+			require.ErrorIs(t, err, tc.want)
+		})
+	}
+}
+
 // Exercise the actual promotion and delivery ledgers, with synthetic bytes,
 // a local status writer and the same TLS mailbox as the full scenario.
 func TestReportReadback(t *testing.T) {
@@ -959,13 +1004,19 @@ func TestReportReadback(t *testing.T) {
 	box := &sink{posts: map[string][]delivery.Reference{}, token: uuid.NewString(), lose: e.Key}
 
 	var interrupt string
+	var skip int
+	inspectErr := delivery.ErrUnavailable
 	cfg := delivery.Config{Tenant: e.Tenant, TriggerID: e.TriggerID, Principal: e.Principal, Action: e.Action,
 		Fields: []string{"start", "end", "definition"}, Timeout: 5 * time.Second,
 		Authorize: func(_ context.Context, access delivery.Access) error {
 			// Inspect is reached only after a winner has been found.
 			if access.Operation == delivery.Inspect && access.Destination == interrupt {
+				if skip > 0 {
+					skip--
+					return nil
+				}
 				interrupt = ""
-				return delivery.ErrUnavailable
+				return inspectErr
 			}
 			return nil
 		}}
@@ -988,6 +1039,60 @@ func TestReportReadback(t *testing.T) {
 	r.mail, err = delivery.NewMail(db, cfg, box.endpoint(t), mailbox, r.pdf)
 	require.NoError(t, err)
 
+	for _, tc := range []struct {
+		name, model, checkpoint, inspect string
+		skip                             int
+	}{
+		{name: "scheduled", model: "ScheduledRequest"},
+		{name: "start", model: "Progress", checkpoint: "start"},
+		{name: "render", model: "Progress", checkpoint: "render"},
+		{name: "publish", model: "ReportFile"},
+		{name: "ready", model: "Progress", checkpoint: "ready"},
+		{name: "csv-promotion", inspect: "csv"},
+		{name: "pdf-promotion", inspect: "pdf"},
+		{name: "pdf-reference", inspect: "pdf", skip: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blocked := e
+			blocked.ID, blocked.AttemptID, blocked.EventID = uuid.New(), uuid.New(), tc.name
+			if tc.model == "ScheduledRequest" {
+				blocked.Source = execution.Source{Type: "schedule", Binding: "morning"}
+			}
+			input := execution.Input{Tenant: blocked.Tenant, Source: blocked.Source, EventID: blocked.EventID}
+			blocked.Key = actions.BusinessKey(input, blocked.TriggerID, blocked.OutputID)
+			writer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				var body struct {
+					Writes []struct {
+						Model  string
+						Values struct{ Step string }
+					}
+				}
+				if json.NewDecoder(req.Body).Decode(&body) != nil || len(body.Writes) != 1 {
+					t.Error("unexpected writer request")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				op := body.Writes[0]
+				if op.Model == tc.model && (tc.checkpoint == "" || op.Values.Step == step(blocked.RunID, blocked.Generation, tc.checkpoint)) {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				w.WriteHeader(http.StatusCreated)
+			}))
+			defer writer.Close()
+			a.URL = writer.URL
+			interrupt, skip, inspectErr = tc.inspect, tc.skip, delivery.ErrDenied
+			require.Equal(t, execution.Refused, r.Send(ctx, blocked))
+			require.Empty(t, interrupt)
+			require.Equal(t, execution.Unknown, r.Lookup(ctx, blocked))
+			var reservations int
+			require.NoError(t, db.QueryRowContext(ctx, "SELECT count(*) FROM execution_deliveries").Scan(&reservations))
+			require.Zero(t, reservations)
+		})
+	}
+	a.URL = atom.URL
+	clear(rendered)
+	inspectErr = delivery.ErrUnavailable
 	for _, phase := range []string{"csv", "pdf"} {
 		interrupt = phase
 		require.Equal(t, execution.NotSent, r.Send(ctx, e), phase)
@@ -1004,8 +1109,12 @@ func TestReportReadback(t *testing.T) {
 	box.mu.Lock()
 	box.receipt = true
 	box.mu.Unlock()
+	interrupt, inspectErr = "pdf", delivery.ErrDenied
+	require.Equal(t, execution.Unknown, r.Lookup(ctx, e))
+	require.Empty(t, interrupt)
 	require.Equal(t, execution.Confirmed, r.Lookup(ctx, e))
 	box.mu.Lock()
 	defer box.mu.Unlock()
+	require.Len(t, box.posts, 1)
 	require.Len(t, box.posts[e.Key], 1)
 }

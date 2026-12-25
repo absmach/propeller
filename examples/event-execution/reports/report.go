@@ -143,6 +143,14 @@ func field(e actions.Effect, k string) string {
 	return s
 }
 
+// Only the live path before the mail adapter starts can attest to non-submission.
+func beforeMail(err error) execution.Delivery {
+	if errors.Is(err, delivery.ErrDenied) {
+		return execution.Refused
+	}
+	return execution.NotSent
+}
+
 func (r *report) Send(ctx context.Context, e actions.Effect) execution.Delivery {
 	if e.Tenant != r.Tenant || e.Actor != r.IDs["requester"] || e.Principal != r.IDs["runner"] ||
 		field(e, "definition") != r.Definition || e.Revision != 1 {
@@ -156,11 +164,11 @@ func (r *report) Send(ctx context.Context, e actions.Effect) execution.Delivery 
 	if e.Source.Type == "schedule" {
 		if err := r.append(ctx, "ScheduledRequest", "requestKey", record{"requestKey": e.EventID, "creator": e.Actor,
 			"definition": r.Definition, "windowStart": field(e, "start"), "windowEnd": field(e, "end")}); err != nil {
-			return execution.NotSent
+			return beforeMail(err)
 		}
 	}
-	if r.progress(ctx, e, "start", "Preparing hourly energy readings") != nil {
-		return execution.NotSent
+	if err := r.progress(ctx, e, "start", "Preparing hourly energy readings"); err != nil {
+		return beforeMail(err)
 	}
 	for _, stage := range []struct {
 		phase   string
@@ -170,11 +178,15 @@ func (r *report) Send(ctx context.Context, e actions.Effect) execution.Delivery 
 		{"pdf", r.pdf},
 		{"mail", r.mail},
 	} {
-		if stage.phase == "pdf" && r.progress(ctx, e, "render", "Rendering private PDF") != nil {
-			return execution.NotSent
+		if stage.phase == "pdf" {
+			if err := r.progress(ctx, e, "render", "Rendering private PDF"); err != nil {
+				return beforeMail(err)
+			}
 		}
-		if r.before != nil && r.before(ctx, e, stage.phase) != nil {
-			return execution.NotSent
+		if r.before != nil {
+			if err := r.before(ctx, e, stage.phase); err != nil {
+				return beforeMail(err)
+			}
 		}
 		if outcome := stage.adapter.Send(ctx, e); outcome != execution.Confirmed {
 			// Only this live, sequential path knows mail has not started.
@@ -187,15 +199,15 @@ func (r *report) Send(ctx context.Context, e actions.Effect) execution.Delivery 
 		if stage.phase == "pdf" {
 			ref, err := r.pdf.Winner(ctx, e)
 			if err != nil {
-				return execution.NotSent
+				return beforeMail(err)
 			}
 			if err = r.append(ctx, "ReportFile", "businessKey", record{"businessKey": e.Key, "requestKey": e.EventID,
 				"definition": r.Definition, "reference": ref.ID.String(), "mediaType": ref.MediaType,
 				"size": float64(ref.Size), "digest": ref.SHA256}); err != nil {
-				return execution.NotSent
+				return beforeMail(err)
 			}
-			if r.progress(ctx, e, "ready", "Private PDF ready") != nil {
-				return execution.NotSent
+			if err := r.progress(ctx, e, "ready", "Private PDF ready"); err != nil {
+				return beforeMail(err)
 			}
 		}
 	}
@@ -258,6 +270,9 @@ func (a *application) readPages(ctx context.Context, period string, out io.Write
 	for range 17 {
 		grant, err := a.authority.AuthorizeService(ctx, authz.ReadConfig, a.Tenant, "energy")
 		if err != nil {
+			if errors.Is(err, execution.ErrUnapproved) || errors.Is(err, authz.ErrUnauthorized) {
+				return delivery.ErrDenied
+			}
 			return err
 		}
 		raw, err := json.Marshal(query)
@@ -266,7 +281,7 @@ func (a *application) readPages(ctx context.Context, period string, out io.Write
 		}
 		req, err := grant.Request(ctx, "/app/list", bytes.NewReader(raw))
 		if err != nil {
-			return err
+			return delivery.ErrDenied
 		}
 		var page struct {
 			Items []struct {
@@ -277,7 +292,10 @@ func (a *application) readPages(ctx context.Context, period string, out io.Write
 		if err = request(req, &page); err != nil {
 			return err
 		}
-		if page.Items == nil || len(page.Items) > pageSize {
+		if page.Items == nil {
+			return delivery.ErrUnavailable
+		}
+		if len(page.Items) > pageSize {
 			return delivery.ErrDenied
 		}
 		chunk := make([][3]int64, 0, len(page.Items))

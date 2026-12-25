@@ -105,6 +105,9 @@ func (a *application) checkWith(ctx context.Context, token, subject, action stri
 		"query":     "mutation($i:AuthzCheckInput!){authzCheck(input:$i){allowed}}",
 		"variables": record{"i": input},
 	}, &answer)
+	if errors.Is(err, delivery.ErrDenied) {
+		return err
+	}
 	if err != nil || len(answer.Errors) != 0 || answer.Data.AuthzCheck.Allowed == nil {
 		return delivery.ErrUnavailable
 	}
@@ -137,8 +140,18 @@ func (a *application) append(ctx context.Context, model, key string, values reco
 		return err
 	}
 	rows, readErr := a.list(ctx, "writer", model, key, values[key].(string))
-	if readErr != nil || len(rows) != 1 || rows[0]["tenant"] != a.Tenant {
+	if errors.Is(readErr, delivery.ErrDenied) {
+		return readErr
+	}
+	if readErr != nil || len(rows) != 1 {
 		return delivery.ErrUnavailable
+	}
+	tenant, ok := rows[0]["tenant"].(string)
+	if !ok || tenant == "" {
+		return delivery.ErrUnavailable
+	}
+	if tenant != a.Tenant {
+		return delivery.ErrDenied
 	}
 	for k, v := range values {
 		if !reflect.DeepEqual(rows[0][k], v) {

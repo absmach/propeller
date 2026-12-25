@@ -138,6 +138,10 @@ before promotion. A unique partial index selects one winner. Promotion is a
 database transition, so no copy or rename can overwrite another winner.
 The winning reference is an opaque UUID, media type, size and SHA-256.
 `Winner(ctx, effect)` verifies the pinned request and object.
+An explicit denial during post-promotion inspection returns `Refused` from
+`Send`. The winner stays private. A temporary verification outage at this
+point returns `Unknown`. Read-only `Lookup` requires a verified winner to
+confirm publication and returns `Unknown` for denied or missing evidence.
 `Download(ctx, tenant, actor, ref)` verifies the exact reference and file before
 returning bytes and rechecks permission before release. Never expose paths,
 temporary objects or a public bucket URL.
