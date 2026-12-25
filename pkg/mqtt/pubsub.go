@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sync"
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
@@ -31,6 +32,8 @@ const (
 	reconnTimeout  = 1
 	disconnTimeout = 250
 
+	maxConcurrentEnqueues = 64
+
 	subscribeMaxRetries = 10
 	subscribeRetryDelay = 3 * time.Second
 )
@@ -50,6 +53,9 @@ type pubsub struct {
 	qos     byte
 	timeout time.Duration
 	logger  *slog.Logger
+
+	enqueueOnce  sync.Once
+	enqueueSlots chan struct{}
 }
 
 type Handler func(topic string, msg map[string]any) error
@@ -79,9 +85,14 @@ func NewPubSub(url string, qos byte, id, username, password, tenantID, channelID
 	}, nil
 }
 
+// Publish shares one deadline across slot acquisition, enqueue and completion.
+// Cancellation cannot retract a message already submitted to Paho.
 func (ps *pubsub) Publish(ctx context.Context, topic string, msg any) error {
 	if topic == "" {
 		return errEmptyTopic
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	data, err := json.Marshal(msg)
@@ -89,17 +100,19 @@ func (ps *pubsub) Publish(ctx context.Context, topic string, msg any) error {
 		return err
 	}
 
-	token := ps.client.Publish(topic, ps.qos, false, data)
-	if token.Error() != nil {
+	ctx, cancel := context.WithTimeoutCause(ctx, ps.timeout, errPublishTimeout)
+	defer cancel()
+	token, err := ps.enqueue(ctx, topic, data)
+	if err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-token.Done():
+		// Completion also signals asynchronous failures while awaiting PUBACK.
 		return token.Error()
 	}
-
-	if ok := token.WaitTimeout(ps.timeout); !ok {
-		return errPublishTimeout
-	}
-
-	// Completion also signals asynchronous failures while awaiting PUBACK.
-	return token.Error()
 }
 
 func (ps *pubsub) Subscribe(ctx context.Context, topic string, handler Handler) error {
@@ -172,6 +185,32 @@ func (ps *pubsub) Disconnect(ctx context.Context) error {
 		ps.client.Disconnect(disconnTimeout)
 
 		return nil
+	}
+}
+
+// Paho can block inside Publish before returning a token and has no context
+// parameter. Acquire capacity before spawning and retain it until Paho returns,
+// even when the caller stops waiting. ACK waits do not occupy enqueue slots.
+func (ps *pubsub) enqueue(ctx context.Context, topic string, data []byte) (mqtt.Token, error) {
+	ps.enqueueOnce.Do(func() { ps.enqueueSlots = make(chan struct{}, maxConcurrentEnqueues) })
+	select {
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	case ps.enqueueSlots <- struct{}{}:
+	}
+	result := make(chan mqtt.Token, 1)
+	go func() {
+		defer func() { <-ps.enqueueSlots }()
+		if ctx.Err() == nil {
+			result <- ps.client.Publish(topic, ps.qos, false, data)
+		}
+	}()
+
+	select {
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	case token := <-result:
+		return token, nil
 	}
 }
 
