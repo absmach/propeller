@@ -194,13 +194,19 @@ func (s *Session) SetParticipant(ctx context.Context, tenant, channel, entity st
 			return errors.New("unexpected channel membership response")
 		}
 	}
+
+	return s.CheckChannelAccess(ctx, tenant, channel, entity, assigned)
+}
+
+// CheckChannelAccess verifies both broker operations without changing grants.
+func (s *Session) CheckChannelAccess(ctx context.Context, tenant, channel, entity string, assigned bool) error {
 	for _, action := range []string{"publish", "subscribe"} {
 		ok, err := s.Allowed(ctx, tenant, channel, entity, action)
 		if err != nil {
 			return err
 		}
 		if ok != assigned {
-			return fmt.Errorf("unexpected channel decision for %s", action)
+			return fmt.Errorf("unexpected channel decision for %s, inspect the assignment and policy in Atom", action)
 		}
 	}
 
@@ -359,9 +365,11 @@ func (s *Session) gql(ctx context.Context, op, query string, vars fields, out an
 		if err == nil {
 			break
 		}
-		// Never replay a mutation, including an ambiguous key creation.
+		// Atom exposes permission checks as GraphQL mutations. They are
+		// read-only. Never retry a credential or membership change here.
 		var limited *rateLimitError
-		if !strings.HasPrefix(query, "query(") || attempt >= 2 || !errors.As(err, &limited) {
+		read := strings.HasPrefix(query, "query(") || op == "authzCheck"
+		if !read || attempt >= 2 || !errors.As(err, &limited) {
 			return fmt.Errorf("%s: %w", op, err)
 		}
 		select {

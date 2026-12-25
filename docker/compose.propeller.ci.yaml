@@ -3,9 +3,15 @@
 
 name: "propeller"
 
+volumes: !override
+  propeller-manager-ci-data:
+
 services:
   manager:
     image: propeller-ci/manager:latest
+    # Keep task state across test restarts without loading a standalone store.
+    volumes:
+      - propeller-manager-ci-data:/tmp
     pull_policy: never
     healthcheck:
       disable: true

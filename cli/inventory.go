@@ -168,6 +168,13 @@ func (d *inventory) reconcileCredential(ctx context.Context, s *atomsdk.Session,
 
 		return nil
 	}
+	// Only a new enrollment may grant access. An operator may have
+	// deliberately removed the service from this channel between runs.
+	if c.Phase == ready || c.Phase == rotate {
+		if err := s.CheckChannelAccess(ctx, d.TenantID, d.ChannelID, c.EntityID, true); err != nil {
+			return err
+		}
+	}
 	key, err := d.obtainKey(ctx, s, file, c, keys, retry)
 	if err != nil {
 		return err
@@ -183,6 +190,11 @@ func (d *inventory) reconcileCredential(ctx context.Context, s *atomsdk.Session,
 			return err
 		}
 		if err := verifyActiveKeys(ctx, s, c.EntityID, key.CredentialID); err != nil {
+			return err
+		}
+	}
+	if c.Phase == rotate {
+		if err := s.CheckChannelAccess(ctx, d.TenantID, d.ChannelID, c.EntityID, true); err != nil {
 			return err
 		}
 	}

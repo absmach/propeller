@@ -134,6 +134,13 @@ The standalone Manager keeps its default Badger and SQLite paths on the
 project's named `propeller-manager-v2-data` volume. Preserve this volume on
 recreation. For custom paths, mount persistent storage before running the
 Manager. Back up any earlier container-only store before replacing it.
+The CI overlay mounts a separate `propeller-manager-ci-data` volume for
+its own inventory and keeps it across Manager restarts.
+
+Verification and rotation check both publish and subscribe permissions.
+If either permission has changed, inspect the channel assignment and policy
+in Atom. The CLI leaves removed grants alone. Restore access explicitly if
+intended, or retire the slot with `revoke` if it is still marked ready.
 Revocation removes the credential, channel assignment and runtime file.
 Terminate existing connections and clear persistent sessions at the broker
 before relying on a cutoff. The authentication check happens on CONNECT.
@@ -172,7 +179,7 @@ any unexpected key before removing it through Atom. Revocation removes the
 channel assignment and local file but stays pending if another active key
 remains. After reconciling the dedicated account, repeat the command. Changed
 identities and missing committed records also require operator inspection.
- Repeating a completed `rotate` starts a new rotation. Repeating
+Repeating a completed `rotate` starts a new rotation. Repeating
 `add-proxy`, `add-proplets --total N` or `revoke` is safe. If the inventory
 is missing, restore the matching backup before resuming. Do not delete it
 to bypass an error. A legacy combined TOML file is rejected.

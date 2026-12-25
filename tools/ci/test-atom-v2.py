@@ -183,7 +183,13 @@ def test(work, http, mqtt, secret, db):
     query = "mutation($i:JSON!){appMembers(input:$i)}"
     assert post("/graphql", {"query": query, "variables": {"i": member}}, token)["data"]["appMembers"]
     check(work, mqtt, accounts["proxy"], allowed=False)
-    print("PASS valid but unassigned service denied publish and subscribe")
+    provision(refused=True)
+    provision("rotate", "proxy", refused=True)
+    assert inventory.read_text() == before
+    assert credentials("proxy") == accounts["proxy"]
+    assert count("propeller_channel_participants") == 3
+    check(work, mqtt, accounts["proxy"], allowed=False)
+    print("PASS removed access blocks verification and rotation without restoring grants")
 
     # An unrelated key must never be adopted, even by a resumed rotation.
     worker = accounts["proplet-2"]["entity_id"]
@@ -246,12 +252,15 @@ def test(work, http, mqtt, secret, db):
     remove_extra(other)
     provision("revoke", "proplet-2")
     provision("revoke", "proplet-2")
+    provision(refused=True)  # The Proxy is still unassigned.
+    member["remove"] = False
+    assert post("/graphql", {"query": query, "variables": {"i": member}}, token)["data"]["appMembers"]
     provision()
     print("PASS unexpected credential, interrupted issuance and revocation drift")
     assert not (directory / "proplet-2.toml").exists()
     check(work, mqtt, current, revoked=True)
-    assert count("propeller_channel_participants") == 2
-    for name in ["manager", "proplet-1"]:
+    assert count("propeller_channel_participants") == 3
+    for name in ["manager", "proplet-1", "proxy"]:
         assert credentials(name) == accounts[name]
         check(work, mqtt, accounts[name])
     print("PASS selective rotation and revocation on fresh connections")

@@ -118,6 +118,9 @@ func (o *provisionOptions) run(cmd *cobra.Command, args []string) error {
 		if _, err := previous.candidate(keys); err != nil {
 			return err
 		}
+		if err := session.CheckChannelAccess(cmd.Context(), d.TenantID, d.ChannelID, previous.EntityID, true); err != nil {
+			return fmt.Errorf("%s: %w", previous.Label, err)
+		}
 	}
 	// Persist all IDs and pending changes before any mutation.
 	if err := d.save(o.file); err != nil {

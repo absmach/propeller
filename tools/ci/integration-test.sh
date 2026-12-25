@@ -323,6 +323,15 @@ export PROPELLER_UID="$(id -u)" PROPELLER_GID="$(id -g)"
 export PROPELLER_CONFIG_DIR="${PROPELLER_CONFIG_DIR:-$REPO_ROOT/docker/.propeller-ci.toml.d}"
 export PROPELLER_TENANT_NAME="${CI_TENANT_NAME:-propeller-ci}"
 export CI_ATOM_URL="$ATOM_URL"
+# The inventory changes between standalone and CI. Check the resolved
+# volume names too so an overlay edit cannot replay standalone tasks.
+manager_volume() {
+    docker compose -f docker/compose.propeller.yaml "$@" --env-file docker/.env config --format json |
+        jq -er '.services.manager.volumes[] as $v | select($v.target == "/tmp" and $v.type == "volume") | .volumes[$v.source].name'
+}
+standalone_store="$(manager_volume)"
+ci_store="$(manager_volume -f docker/compose.propeller.ci.yaml)"
+[[ "$ci_store" != "$standalone_store" ]] || fail "CI and standalone share Manager storage"
 log "Preparing Atom V2"
 bash tools/ci/build-atom-v2.sh
 log "Starting base services"
