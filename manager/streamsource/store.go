@@ -62,7 +62,7 @@ func (c Config) record(ctx context.Context, tx *sql.Tx, e *event) (bool, error) 
 		if err := c.confirm(ctx, tx, e); err != nil {
 			return false, err
 		}
-		if e.receipt != uuid.Nil {
+		if e.reason == "" {
 			return true, nil
 		}
 	}

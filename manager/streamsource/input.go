@@ -214,7 +214,7 @@ func (m *Manager) selectMatches(e *event, fields map[string]jsontext.Value, now 
 func (m *Manager) prepare(ctx context.Context, e *event, d amqp.Delivery) error {
 	fields := m.decode(e, d)
 	if m.cfg.Mode == Live {
-		replay, err := m.replay(ctx, e)
+		replay, err := m.replay(ctx, e, d)
 		if err != nil || replay || e.offset < m.Status().NextOffset {
 			return err
 		}

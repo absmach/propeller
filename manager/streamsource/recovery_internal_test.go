@@ -11,6 +11,38 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestSharedQueueExactRoutes(t *testing.T) {
+	t.Parallel()
+	for _, order := range []string{"accept-first", "reject-first"} {
+		t.Run(order, func(t *testing.T) {
+			t.Parallel()
+			ctx, db, c := t.Context(), database(t), config()
+			publish(t, db, fixture(t, c), 0)
+			other := c
+			other.Group, other.Subtopic, other.StateKey = "second", "sensors/second", "another"
+			a, b := reader(t, c, db, &gate{}), reader(t, other, db, &gate{})
+			d := delivery(c, 0)
+			d.Headers["group-id"] = other.group()
+			if order == "reject-first" {
+				require.NoError(t, b.process(ctx, d))
+			}
+			require.NoError(t, a.process(ctx, delivery(c, 0)))
+			require.NoError(t, b.process(ctx, d))
+			require.Equal(t, "route", (<-b.Decisions()).Reason)
+			require.NoError(t, b.process(ctx, d))
+			require.EqualValues(t, 1, query(t, db, "SELECT count(*) FROM execution_stream_rejections"))
+			require.NoError(t, b.process(ctx, delivery(other, 1)))
+			require.EqualValues(t, 2, b.Status().NextOffset)
+			require.EqualValues(t, 2, query(t, db, "SELECT count(*) FROM execution_runs"))
+			d.Body = []byte(`{"temperature":1}`)
+			require.ErrorIs(t, b.process(ctx, d), execution.ErrReceiptConflict)
+			changed := delivery(c, 0)
+			changed.Headers["x-source-topic"] = delivery(other, 0).Headers["x-source-topic"]
+			require.ErrorIs(t, a.process(ctx, changed), execution.ErrReceiptConflict)
+		})
+	}
+}
+
 func TestRetryRespectsStreamPolicy(t *testing.T) {
 	t.Parallel()
 	for _, constraint := range []string{"state-key", "tenant-budget"} {
