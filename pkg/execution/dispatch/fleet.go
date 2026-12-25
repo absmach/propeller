@@ -101,7 +101,7 @@ func (f *Fleet) exchange(ctx context.Context, w Worker, req request, body []byte
 	return resp, result, err
 }
 
-func (f *Fleet) place(ctx context.Context, d deployment, previous string, allowed func(Worker) bool) (Worker, execution.Confirmation, error) {
+func (f *Fleet) place(ctx context.Context, d deployment, previous string, allowed func(Worker) error) (Worker, execution.Confirmation, error) {
 	ctx, stop := context.WithTimeout(ctx, loadTimeout+checkTimeout)
 	defer stop()
 	// Ineligible routes can occur anywhere in the pool. Rotate from the
@@ -123,8 +123,14 @@ func (f *Fleet) place(ctx context.Context, d deployment, previous string, allowe
 	outcome := execution.ErrUnapproved
 	for i := range candidates {
 		w := f.workers[candidates[(start+i)%len(candidates)]]
-		if allowed != nil && !allowed(w) {
-			continue
+		if allowed != nil {
+			if err := allowed(w); err != nil {
+				if errors.Is(err, execution.ErrNotReady) {
+					outcome = execution.ErrNotReady
+				}
+
+				continue
+			}
 		}
 		observed, err := f.prepare(ctx, w, d)
 		if err == nil {
