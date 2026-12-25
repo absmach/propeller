@@ -16,13 +16,20 @@ import (
 // A reservation survives a crash, even if the host never learns whether
 // it committed. Only a positively unaccepted send may be attempted again.
 func (b binding) reserve(ctx context.Context, e actions.Effect, digest []byte) (bool, execution.Delivery) {
+	// A pool wait cannot have submitted the reservation. Once the query
+	// starts, an error can also mean that its commit reply was lost.
+	conn, err := b.db.Conn(ctx)
+	if err != nil {
+		return false, execution.NotSent
+	}
 	var attempt uuid.UUID
-	err := b.db.QueryRowContext(ctx, `INSERT INTO execution_deliveries
+	err = conn.QueryRowContext(ctx, `INSERT INTO execution_deliveries
 		(tenant,delivery_key,request_digest,attempt,outcome) VALUES ($1,$2,$3,$4,'unknown')
 		ON CONFLICT (tenant,delivery_key) DO UPDATE SET attempt=$4,outcome='unknown',updated_at=clock_timestamp()
 		WHERE execution_deliveries.request_digest=$3 AND execution_deliveries.attempt<>$4
 			AND execution_deliveries.outcome IN ('not_sent','refused')
 		RETURNING attempt`, e.Tenant, e.Key, digest, e.AttemptID).Scan(&attempt)
+	_ = conn.Close() // Release before recorded, including on single-connection pools.
 	if errors.Is(err, sql.ErrNoRows) {
 		outcome, _ := b.recorded(ctx, e, digest)
 

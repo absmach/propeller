@@ -202,7 +202,9 @@ produce `unknown`. A negative search cannot prove non-acceptance.
 ## Recovery and rollback
 
 * PostgreSQL reserves one external send per tenant and logical key before
-  network I/O. Its digest binds the request, identity and route. Only a
+  provider I/O. A timeout waiting for a database connection before reservation
+  returns `not_sent`. An ambiguous reservation result stays `unknown`.
+  The digest binds the request, identity and route. Only a
   different attempt after proven non-acceptance or rejection can submit again.
   Immediate confirmation stores a SHA-256 receipt fingerprint. The original
   provider ID, endpoint, mailbox, token and payload stay out of the ledger.

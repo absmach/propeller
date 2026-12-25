@@ -29,6 +29,34 @@ func confirm(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, `{"deliveryId":%q,"outcome":"confirmed","receipt":"private-provider-id"}`, r.Header.Get("Idempotency-Key"))
 }
 
+func TestPoolTimeoutBeforeReservation(t *testing.T) {
+	t.Parallel()
+	ctx, db, cfg := t.Context(), database(t), config()
+	e := effect(cfg)
+	var posts atomic.Int32
+	ep := endpoint(t, func(w http.ResponseWriter, r *http.Request) {
+		posts.Add(1)
+		confirm(w, r)
+	})
+	cfg.Timeout = time.Second
+	n, err := delivery.NewWebhook(db, cfg, ep, nil)
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	held, err := db.Conn(ctx)
+	require.NoError(t, err)
+	first := n.Send(ctx, e)
+	require.NoError(t, held.Close())
+	require.Equal(t, execution.NotSent, first)
+	require.Zero(t, posts.Load())
+	var count int
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT count(*) FROM execution_deliveries").Scan(&count))
+	require.Zero(t, count)
+
+	require.Equal(t, execution.Confirmed, n.Send(ctx, retry(e)))
+	require.Equal(t, execution.Confirmed, n.Send(ctx, retry(e)))
+	require.EqualValues(t, 1, posts.Load())
+}
+
 func TestTimeoutBeforeAcceptance(t *testing.T) {
 	t.Parallel()
 	db, cfg := database(t), config()
