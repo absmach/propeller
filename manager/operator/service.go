@@ -8,6 +8,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"database/sql"
+	"encoding/json/v2"
 	"errors"
 	"log/slog"
 	"regexp"
@@ -124,13 +125,27 @@ func (s *service) Version(ctx context.Context, id, version string) (operations.V
 	if err != nil || a.Key != k || a.Function.ID != version {
 		return v, execution.ErrNotFound
 	}
+	// Apply the same immutable JSONB equality as Registry.Save. Identical
+	// component bytes can have different approved limits or capabilities.
+	manifest, err := json.Marshal(a.Function)
+	if err != nil {
+		return v, err
+	}
 	v.ID, v.Digest = version, a.Function.Digest
-	err = s.cfg.DB.QueryRowContext(ctx, `SELECT count(*)>0, COALESCE(bool_or(v.verified),false),
- COALESCE(max(v.revision) FILTER (WHERE v.revision=t.active_revision),0)
- FROM execution_trigger_versions v JOIN execution_triggers t USING(tenant,trigger_id)
- JOIN execution_functions f ON f.tenant=v.tenant AND f.version=v.function_version
- WHERE v.tenant=$1 AND v.trigger_id=$2 AND v.function_version=$3 AND f.manifest->>'digest'=$4`,
-		k.Tenant, id, version, v.Digest).Scan(&v.Registered, &v.Verified, &v.ActiveRevision)
+	err = s.cfg.DB.QueryRowContext(ctx, `SELECT f.manifest = $4::jsonb,
+		bool_or(v.verified), COALESCE(max(v.revision) FILTER (WHERE v.revision=t.active_revision),0)
+		FROM execution_trigger_versions v JOIN execution_triggers t USING(tenant,trigger_id)
+		JOIN execution_functions f ON f.tenant=v.tenant AND f.version=v.function_version
+		WHERE v.tenant=$1 AND v.trigger_id=$2 AND v.function_version=$3
+		GROUP BY f.tenant, f.version`,
+		k.Tenant, id, version, manifest).Scan(&v.Registered, &v.Verified, &v.ActiveRevision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return v, nil
+	}
+	if err == nil && !v.Registered {
+		v.ManifestMismatch = true
+		v.Verified, v.ActiveRevision = false, 0
+	}
 
 	return v, err
 }

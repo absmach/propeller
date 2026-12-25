@@ -238,7 +238,9 @@ func (d *Dispatcher) finish(ctx context.Context, t execution.Token, a execution.
 		if errors.Is(err, execution.ErrInvalid) {
 			err = d.fail(ctx, t, a, execution.InvalidResult, execution.ErrInvalid)
 		}
-	case workerBusy, missingCode, "deadline", "host_timeout", "cancelled":
+	case "deadline", "host_timeout":
+		err = d.fail(ctx, t, a, execution.WorkerTimeout, execution.ErrNotReady)
+	case workerBusy, missingCode, "cancelled":
 		// Cache loss between check and invoke is a fresh attempt, never a
 		// second publication of this intent. The next placement reloads.
 		err = d.fail(ctx, t, a, execution.Unavailable, execution.ErrNotReady)

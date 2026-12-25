@@ -38,7 +38,8 @@ SELECT count(*),
  FROM due JOIN execution_receipts i USING(tenant,receipt_id)`
 
 const attemptMetrics = `SELECT
- count(*) FILTER (WHERE outcome IN ('lease_expired','reply_unknown','delivery_unknown') AND finished_at>=lease_until),
+ count(*) FILTER (WHERE outcome='worker_timeout' OR
+    (outcome IN ('lease_expired','reply_unknown','delivery_unknown') AND finished_at>=lease_until)),
  count(*) FILTER (WHERE stage='apply' AND outcome='denied'),
  count(DISTINCT worker_id) FILTER (WHERE stage='compute' AND worker_id<>'' AND outcome IN ('succeeded','applying') AND finished_at>=statement_timestamp()-interval '5 minutes')
  FROM execution_attempts WHERE tenant=$1`
@@ -128,7 +129,7 @@ func (m measurements) registry() *prometheus.Registry {
 	optional("oldest_unprocessed_event_seconds", "Age by event time of the oldest due input.", m.oldest)
 	optional("retention_headroom_seconds", "Time to earliest settled receipt purge eligibility. Negative means overdue.", m.retention)
 	optional("run_latency_seconds", "Mean end-to-end duration of retained terminal runs.", m.latency)
-	gauge("timeouts", "Retained attempts closed on lease expiration.", float64(m.timeouts))
+	gauge("timeouts", "Retained attempts closed by worker timeout or lease expiration.", float64(m.timeouts))
 	gauge("denied_actions", "Retained apply attempts with a denied outcome.", float64(m.denied))
 	gauge("uncertain_deliveries", "Actions awaiting independent reconciliation.", float64(m.uncertain))
 	gauge("overdue_schedules", "Active unblocked schedules past the intended instant, including retry backoff.", float64(m.overdue))

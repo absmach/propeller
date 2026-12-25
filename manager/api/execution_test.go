@@ -201,20 +201,25 @@ func newOperator(t *testing.T) *operatorFixture {
 	require.NoError(t, err)
 	f.store, err = execution.NewPostgresStore(db)
 	require.NoError(t, err)
+	f.serve(t, f.store, f)
+
+	return f
+}
+
+func (f *operatorFixture) serve(t *testing.T, store execution.RunStore, catalog execution.Catalog) {
+	t.Helper()
 	logger := slog.New(slog.NewJSONHandler(&f.log, nil))
 	a := f.authority(t, logger)
-	legacy := api.MakePrivateHandler(nil, logger, "manager", snapshot.Trigger.Tenant, a)
+	legacy := api.MakePrivateHandler(nil, logger, "manager", f.snapshot.Trigger.Tenant, a)
 	config := operator.Config{
-		Authority: a, DB: db, Store: f.store, Registry: f.registry, Dispatcher: f, Catalog: f,
-		Tenants: []string{snapshot.Trigger.Tenant, f.foreign}, Logger: logger, Source: f.source, Observe: f.observer,
+		Authority: a, DB: f.db, Store: store, Registry: f.registry, Dispatcher: f, Catalog: catalog,
+		Tenants: []string{f.snapshot.Trigger.Tenant, f.foreign}, Logger: logger, Source: f.source, Observe: f.observer,
 	}
 	handler, err := api.WithExecution(legacy, config)
 	require.NoError(t, err)
 	f.server = httptest.NewServer(handler)
 	t.Cleanup(f.server.Close)
 	f.client = f.as(t, "operator0")
-
-	return f
 }
 
 func (f *operatorFixture) as(t *testing.T, token string) *sdk.ExecutionClient {
@@ -668,4 +673,100 @@ func TestOperatorSparsePage(t *testing.T) {
 	require.Empty(t, tail.Next)
 	require.Len(t, tail.Runs, 1)
 	require.Equal(t, visible.ID, tail.Runs[0].ID)
+}
+
+// Complete after the authorized Get but before the attempt page is read.
+type completingStore struct {
+	execution.RunStore
+
+	once     sync.Once
+	complete func() error
+}
+
+func (s *completingStore) Attempts(ctx context.Context, id execution.RunID, after int64, limit int) ([]execution.Attempt, error) {
+	var err error
+	s.once.Do(func() { err = s.complete() })
+	if err != nil {
+		return nil, err
+	}
+
+	return s.RunStore.Attempts(ctx, id, after, limit)
+}
+
+func TestOperatorConcurrentCompletion(t *testing.T) {
+	t.Parallel()
+	ctx, f := t.Context(), newOperator(t)
+	f.publish(t, trigger)
+	id := f.accept(t, trigger)
+	c := f.claim(t, id)
+	worker := f.assign(t, c)
+	f.serve(t, &completingStore{RunStore: f.store, complete: func() error {
+		return f.store.Complete(ctx, c.Token, worker, []byte("true"))
+	}}, f)
+	h, err := f.client.GetRun(ctx, id.ID, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, h.Attempts, 1)
+	require.Equal(t, c.Generation, h.Run.Generation)
+	require.Equal(t, execution.Applying, h.Run.Status)
+	require.NotNil(t, h.Run.Action)
+	require.Equal(t, execution.ActionPending, h.Run.Action.Status)
+	require.NotNil(t, h.Attempts[0].FinishedAt)
+	require.Equal(t, "applying", h.Attempts[0].Outcome)
+}
+
+func TestOperatorManifestMismatch(t *testing.T) {
+	t.Parallel()
+	ctx, f := t.Context(), newOperator(t)
+	f.publish(t, trigger)
+	approval := f.snapshot
+	approval.Function.Limits.MemoryBytes /= 2
+	f.serve(t, f.store, &operatorFixture{snapshot: approval})
+	v, err := f.client.Version(ctx, trigger, approval.Function.ID)
+	require.NoError(t, err)
+	require.Equal(t, approval.Function.Digest, v.Digest)
+	require.True(t, v.ManifestMismatch)
+	require.False(t, v.Registered)
+	require.False(t, v.Verified)
+	require.Zero(t, v.ActiveRevision)
+}
+
+func TestOperatorNanosecondBoundaries(t *testing.T) {
+	t.Parallel()
+	ctx, f := t.Context(), newOperator(t)
+	f.publish(t, trigger)
+	id := f.accept(t, trigger)
+	h, err := f.client.GetRun(ctx, id.ID, 0, 10)
+	require.NoError(t, err)
+	for _, delta := range []time.Duration{-1, 0, 1, 999, time.Microsecond} {
+		boundary := h.Run.CreatedAt.Add(delta)
+		from, err := f.client.ListRuns(ctx, operations.Filter{From: boundary})
+		require.NoError(t, err)
+		until, err := f.client.ListRuns(ctx, operations.Filter{Until: boundary})
+		require.NoError(t, err)
+		require.Equal(t, delta <= 0, len(from.Runs) == 1, "from at %s", delta)
+		require.Equal(t, delta > 0, len(until.Runs) == 1, "until at %s", delta)
+	}
+}
+
+func TestOperatorWorkerTimeout(t *testing.T) {
+	t.Parallel()
+	ctx, f := t.Context(), newOperator(t)
+	f.publish(t, trigger)
+	id := f.accept(t, trigger)
+	c := f.claim(t, id)
+	require.ErrorIs(t, f.store.Fail(ctx, c.Token, execution.Assignment{}, execution.WorkerTimeout), execution.ErrInvalid)
+	worker := f.assign(t, c)
+	require.NoError(t, f.store.Fail(ctx, c.Token, worker, execution.WorkerTimeout))
+	h, err := f.client.GetRun(ctx, id.ID, 0, 10)
+	require.NoError(t, err)
+	require.Equal(t, execution.Retryable, h.Run.Status)
+	require.Equal(t, "worker_timeout", h.Run.Error)
+	require.Len(t, h.Attempts, 1)
+	require.Equal(t, h.Run.Error, h.Attempts[0].Outcome)
+	metrics, err := f.client.Metrics(ctx)
+	require.NoError(t, err)
+	require.Contains(t, metrics, "\npropeller_execution_timeouts 1\n")
+	foreign, err := f.as(t, "operator1").Metrics(ctx)
+	require.NoError(t, err)
+	require.Contains(t, foreign, "\npropeller_execution_timeouts 0\n")
 }

@@ -38,11 +38,12 @@ type TriggerStatus struct {
 }
 
 type Version struct {
-	ID             string `json:"id"`
-	Digest         string `json:"digest"`
-	Registered     bool   `json:"registered"`
-	Verified       bool   `json:"verified"`
-	ActiveRevision int64  `json:"activeRevision"`
+	ID               string `json:"id"`
+	Digest           string `json:"digest"`
+	Registered       bool   `json:"registered"`
+	ManifestMismatch bool   `json:"manifestMismatch,omitempty"`
+	Verified         bool   `json:"verified"`
+	ActiveRevision   int64  `json:"activeRevision"`
 }
 
 type Filter struct {

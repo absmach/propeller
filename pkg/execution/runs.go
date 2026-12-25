@@ -164,6 +164,7 @@ type Failure string
 
 const (
 	Unavailable   Failure = "unavailable"
+	WorkerTimeout Failure = "worker_timeout"
 	Denied        Failure = "denied"
 	InvalidResult Failure = "invalid_result"
 	Rejected      Failure = "rejected"

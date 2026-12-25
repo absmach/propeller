@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
+	"reflect"
 	"time"
 
 	"github.com/absmach/propeller/pkg/api/operations"
@@ -21,7 +22,7 @@ import (
 func safeCode(code string) string {
 	switch code {
 	case "", "artifact_mismatch", "not_ready", "unapproved", "invalid", "expired", "retired", "conflict", "changed", "immutable", "disabled", "missing_or_hidden", "stale",
-		"lease_expired", "reply_unknown", "delivery_unknown", "unavailable", "denied", "invalid_result", "rejected", "not_sent", "refused", "applying", "succeeded", "canceled":
+		"lease_expired", "reply_unknown", "delivery_unknown", "worker_timeout", "unavailable", "denied", "invalid_result", "rejected", "not_sent", "refused", "applying", "succeeded", "canceled":
 		return code
 	default:
 		return "unknown"
@@ -78,6 +79,12 @@ func cursorScope(id authz.Identity, f operations.Filter) []byte {
 	return []byte(id.Tenant + "|" + id.Subject + "|" + f.Trigger + "|" + string(f.Status) + "|" + f.From.UTC().Format(time.RFC3339Nano) + "|" + f.Until.UTC().Format(time.RFC3339Nano))
 }
 
+// A stored instant is an exact microsecond. Both >= from and < until
+// therefore require rounding a fractional boundary toward the future.
+func databaseBoundary(t time.Time) time.Time {
+	return t.Add(time.Microsecond - time.Nanosecond).Truncate(time.Microsecond)
+}
+
 func (s *service) Runs(ctx context.Context, f operations.Filter) (operations.Page, error) {
 	var empty operations.Page
 	id, err := s.caller(ctx)
@@ -96,7 +103,10 @@ func (s *service) Runs(ctx context.Context, f operations.Filter) (operations.Pag
 		}
 	}
 	scope := cursorScope(id, f)
-	h := execution.History{From: f.From, Until: f.Until, TriggerID: f.Trigger, State: f.Status, Limit: execution.MaxBatch}
+	h := execution.History{
+		From: databaseBoundary(f.From), Until: databaseBoundary(f.Until),
+		TriggerID: f.Trigger, State: f.Status, Limit: execution.MaxBatch,
+	}
 	if f.Cursor != "" {
 		token, err := base64.RawURLEncoding.Strict().DecodeString(f.Cursor)
 		if err != nil {
@@ -163,16 +173,37 @@ func (s *service) authorizedRun(ctx context.Context, id uuid.UUID, op authz.Oper
 	return r, nil
 }
 
+// An attempt can complete and create an action without advancing generation.
+// Bracket the attempt page with matching full run reads. No transaction or
+// lock spans an Atom authorization check. Bound retries on a busy run.
+func (s *service) readHistory(ctx context.Context, id uuid.UUID, after int64, limit int) (execution.Run, []execution.Attempt, error) {
+	for range 3 {
+		r, err := s.authorizedRun(ctx, id, authz.History)
+		if err != nil {
+			return execution.Run{}, nil, err
+		}
+		attempts, err := s.cfg.Store.Attempts(ctx, r.RunID, after, limit)
+		if err != nil {
+			return execution.Run{}, nil, err
+		}
+		current, err := s.cfg.Store.Get(ctx, r.RunID)
+		if err != nil {
+			return execution.Run{}, nil, err
+		}
+		if reflect.DeepEqual(r, current) {
+			return r, attempts, nil
+		}
+	}
+
+	return execution.Run{}, nil, execution.ErrConflict
+}
+
 func (s *service) Run(ctx context.Context, id uuid.UUID, after int64, limit int) (operations.History, error) {
 	var empty operations.History
 	if after < 0 || limit < 1 || limit > operations.MaxPage {
 		return empty, execution.ErrInvalid
 	}
-	r, err := s.authorizedRun(ctx, id, authz.History)
-	if err != nil {
-		return empty, err
-	}
-	attempts, err := s.cfg.Store.Attempts(ctx, r.RunID, after, limit+1)
+	r, attempts, err := s.readHistory(ctx, id, after, limit+1)
 	if err != nil {
 		return empty, err
 	}

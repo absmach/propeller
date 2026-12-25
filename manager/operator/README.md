@@ -47,6 +47,11 @@ Methods accept a context. Use `operations.Filter` from
 `pkg/api/operations` for ListRuns and a run UUID, after generation and
 page size for GetRun. The CLI commands below use the same client.
 
+If `manifestMismatch` is true, the stored version differs from the current
+catalog approval, even if its artifact digest is unchanged. The API reports
+registration, verification and active revision for the exact approved
+manifest. Restore the approval or register a new immutable version ID.
+
 Use the returned generation or refresh status before the next command.
 Run command acknowledgements identify the generation acted on. The next
 lease advances the generation. A 409 means the generation, transition or
@@ -123,7 +128,9 @@ Even an empty page can continue because only 64 candidates are inspected.
 Tokens are opaque and local to one Manager process. Use the same instance
 or restart the query after failover. Pages are live, so a status change can
 affect subsequent pages. Detail returns attempts in ascending generation
-order with the same limits. Pass `nextAfter` as `after` (CLI `--after`).
+order with the same limits. If the run keeps changing while reading the
+attempts, refresh the detail page on a 409 response. Pass `nextAfter` as
+`after` (CLI `--after`).
 
 Read models omit arguments, results, credentials, principals, worker names,
 templates, recipients and output references. Canonical UUIDs and W3C trace
@@ -149,7 +156,7 @@ has no population. Live observations include a separate `_known` gauge.
 | stream_retention_headroom | Next unread offset minus broker retention floor. Investigate a shrinking margin. Leave unknown when the broker has no floor observation. |
 | ready_workers, responding_workers | Runner-observed ready count and distinct workers with successful computations in the last five minutes. Recent activity alone cannot establish readiness. |
 | run_latency_seconds | Mean creation-to-finish time for retained terminal runs, including delays and retries. |
-| timeouts | Retained attempts closed on lease expiry, including unknown replies. Generic unavailable errors cannot identify a worker deadline. |
+| timeouts | Retained attempts closed on lease expiry or an authenticated worker deadline or host timeout. Worker timeouts are retryable and appear as `worker_timeout`. Older `unavailable` outcomes cannot distinguish deadlines. |
 | duplicates_suppressed_total | Replays suppressed by the reporting live source since startup. Check reconnects and acknowledgement failures. |
 | denied_actions, uncertain_deliveries | Retained denied apply attempts and currently uncertain actions. Review grants or reconcile with the destination. |
 | overdue_schedules, blocked_schedules | Active unblocked schedules past their intended instant, including backoff, and quarantined schedules requiring intervention. |
