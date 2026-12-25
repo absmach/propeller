@@ -200,44 +200,59 @@ func ActiveInTx(ctx context.Context, tx *sql.Tx, key Key) (Snapshot, error) {
 
 const eligible = `lifecycle = 'active' AND (atom_until IS NULL OR atom_until > clock_timestamp())`
 
-func active(ctx context.Context, q rowQueryer, key Key, lock string, missing error) (Snapshot, error) {
+func activeRevision(ctx context.Context, q rowQueryer, key Key, lock string, missing error) (int64, error) {
 	var revision int64
+	var hold bool
 	// A SELECT target expression may run before LockRows waits. Evaluate
 	// expiry outside the locking query, once PostgreSQL has the current row.
 	err := q.QueryRowContext(ctx, `WITH binding AS MATERIALIZED (
-			SELECT lifecycle, atom_until, active_revision FROM execution_triggers
+			SELECT tenant, trigger_id, lifecycle, atom_until, active_revision FROM execution_triggers
 			WHERE tenant = $1 AND trigger_id = $2`+lock+`
-		) SELECT CASE WHEN `+eligible+` THEN active_revision ELSE 0 END FROM binding`,
-		key.Tenant, key.TriggerID).Scan(&revision)
+		) SELECT CASE WHEN `+eligible+` THEN active_revision ELSE 0 END, `+held+` FROM binding t`,
+		key.Tenant, key.TriggerID).Scan(&revision, &hold)
 	if errors.Is(err, sql.ErrNoRows) {
-		return Snapshot{}, missing
+		return 0, missing
 	}
 	if err != nil {
-		return Snapshot{}, err
+		return 0, err
+	}
+	if hold {
+		return 0, ErrHeld
 	}
 	if revision == 0 {
-		return Snapshot{}, ErrInactive
+		return 0, ErrInactive
 	}
 
-	snap, err := version(ctx, q, key, revision, false)
+	return revision, nil
+}
+
+func active(ctx context.Context, q rowQueryer, key Key, lock string, missing error) (Snapshot, error) {
+	revision, err := activeRevision(ctx, q, key, lock, missing)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	// Loading the immutable version can wait behind a migration. A lease
-	// can expire even under a shared lock. For non-locking reads a refresh
-	// can also disable or replace the binding during that wait.
-	var current bool
-	err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM execution_triggers
-		WHERE tenant=$1 AND trigger_id=$2 AND active_revision=$3 AND `+eligible+`)`,
-		key.Tenant, key.TriggerID, revision).Scan(&current)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	if !current {
-		return Snapshot{}, ErrInactive
+	for range 3 {
+		snap, err := version(ctx, q, key, revision, false)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		// Loading a version may block long enough for a lease to expire.
+		// An unlocked read can also span a rollout. Load the replacement
+		// so active-only actions see it and pinned actions are not refused
+		// solely because two approved versions exchanged places.
+		current, err := activeRevision(ctx, q, key, "", ErrInactive)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		if current == revision {
+			return snap, nil
+		}
+		revision = current
 	}
 
-	return snap, nil
+	// A continuously changing pointer is inconclusive. Do not authorize
+	// a send or report an explicit denial from an inconsistent read.
+	return Snapshot{}, ErrNotReady
 }
 
 func (r *PostgresRegistry) validate(ctx context.Context, key Key, s Snapshot) error {

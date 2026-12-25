@@ -26,19 +26,22 @@ func (s *PostgresStore) Assign(ctx context.Context, tok Token, worker Assignment
 // the current attempt and the source in one snapshot after transport setup.
 // A newer active revision does not change a run's immutable pins.
 func (s *PostgresStore) CheckAssignment(ctx context.Context, tok Token, workerID string) error {
-	var active bool
-	err := s.db.QueryRowContext(ctx, `SELECT `+eligible+`
+	var active, hold bool
+	err := s.db.QueryRowContext(ctx, `SELECT `+eligible+`, `+held+`
 		FROM execution_attempts a JOIN execution_runs r USING (tenant,run_id,generation)
 		JOIN execution_triggers t USING (tenant,trigger_id)
 		WHERE r.tenant=$1 AND r.run_id=$2 AND r.generation=$3 AND a.attempt_id=$4
 			AND a.worker_id=$5 AND a.stage='compute' AND a.dispatched_at IS NOT NULL
 			AND a.finished_at IS NULL AND r.state='running' AND r.lease_until>clock_timestamp()`,
-		tok.Tenant, tok.ID, tok.Generation, tok.AttemptID, workerID).Scan(&active)
+		tok.Tenant, tok.ID, tok.Generation, tok.AttemptID, workerID).Scan(&active, &hold)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrConflict
 	}
 	if err != nil {
 		return err
+	}
+	if hold {
+		return ErrHeld
 	}
 	if !active {
 		return ErrInactive
@@ -50,25 +53,32 @@ func (s *PostgresStore) CheckAssignment(ctx context.Context, tok Token, workerID
 func (a current) dispatch(ctx context.Context, tx *sql.Tx, worker string) error {
 	// A lock wait can outlive either lease. Lock the binding and attempt
 	// before sampling the exact dispatch time used for both comparisons.
-	var active, sent bool
-	err := tx.QueryRowContext(ctx, `WITH locked AS MATERIALIZED (
-			SELECT t.lifecycle, t.atom_until, a.lease_until
+	// Use a fresh statement snapshot for the source failure after a wait
+	// behind a refresh that may have updated both tables.
+	if _, err := tx.ExecContext(ctx, `SELECT FROM execution_triggers t JOIN execution_attempts a ON a.tenant=t.tenant
+		WHERE t.tenant=$1 AND t.trigger_id=$2 AND a.run_id=$3 AND a.generation=$4
+		FOR SHARE OF t FOR UPDATE OF a`, a.Tenant, a.key.TriggerID, a.ID, a.Generation); err != nil {
+		return err
+	}
+	var active, hold, sent bool
+	err := tx.QueryRowContext(ctx, `WITH intent AS MATERIALIZED (
+			SELECT t.tenant, t.trigger_id, t.lifecycle, t.atom_until, a.lease_until, clock_timestamp() AS at
 			FROM execution_triggers t JOIN execution_attempts a ON a.tenant=t.tenant
 			WHERE t.tenant=$1 AND t.trigger_id=$2 AND a.run_id=$3 AND a.generation=$4
-			FOR SHARE OF t FOR UPDATE OF a
-		), intent AS MATERIALIZED (
-			SELECT lifecycle, atom_until, lease_until, clock_timestamp() AS at FROM locked
 		), decision AS MATERIALIZED (
-			SELECT at, lease_until, lifecycle='active' AND (atom_until IS NULL OR atom_until > at) AS active
-			FROM intent
+			SELECT at, lease_until, `+held+` AS hold, lifecycle='active' AND (atom_until IS NULL OR atom_until > at) AS active
+			FROM intent t
 		), dispatched AS (
 			UPDATE execution_attempts a SET worker_id=$5, dispatched_at=d.at FROM decision d
 			WHERE a.tenant=$1 AND a.run_id=$3 AND a.generation=$4 AND a.dispatched_at IS NULL
-			  AND d.active AND d.lease_until > d.at RETURNING 1
-		) SELECT active, EXISTS(SELECT FROM dispatched) FROM decision`,
-		a.Tenant, a.key.TriggerID, a.ID, a.Generation, worker).Scan(&active, &sent)
+			  AND d.active AND NOT d.hold AND d.lease_until > d.at RETURNING 1
+		) SELECT active, hold, EXISTS(SELECT FROM dispatched) FROM decision`,
+		a.Tenant, a.key.TriggerID, a.ID, a.Generation, worker).Scan(&active, &hold, &sent)
 	if err != nil {
 		return err
+	}
+	if hold {
+		return ErrHeld
 	}
 	if !active {
 		return ErrInactive

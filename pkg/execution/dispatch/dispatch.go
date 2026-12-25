@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/absmach/propeller/pkg/execution"
+	"github.com/google/uuid"
 )
 
 // Authorize checks current authority for actor, execution principal, revision,
@@ -79,54 +80,17 @@ func (d *Dispatcher) Dispatch(ctx context.Context, c execution.Claim) error {
 	}
 	assignment := execution.Assignment{WorkerID: w.ID, TaskID: dep.TaskID, Digest: dep.Function.Digest}
 	if err := d.store.Assign(ctx, c.Token, assignment); err != nil {
+		if errors.Is(err, execution.ErrHeld) {
+			return errors.Join(err, d.store.Release(ctx, c.Token, execution.Assignment{}, uuid.Nil))
+		}
 		if errors.Is(err, execution.ErrInactive) {
 			return d.beforeSend(ctx, c, err)
 		}
 
 		return err
 	}
-	// Use the committed database timestamp, not a caller-supplied budget.
-	a, err := d.current(ctx, c.RunID, c.Generation)
-	if err != nil {
-		return err
-	}
-	if a.Token != c.Token || a.WorkerID != w.ID || a.DispatchedAt == nil || a.FinishedAt != nil {
-		return execution.ErrConflict
-	}
-	correlation := bind(a, dep, work.TraceID)
-	until := time.UnixMilli(correlation.ExpiresAtMS)
-	if !time.Now().Before(until) {
-		return d.fail(ctx, c.Token, assignment, execution.Unavailable, execution.ErrNotReady)
-	}
-	call, done := context.WithDeadline(ctx, until)
-	defer done()
-	// Assignment and TLS setup may have waited. No application bytes
-	// have been written if this synchronous check refuses the invocation.
-	var refused error
-	w.beforeInvoke = func() error {
-		refused = d.checkInvocation(call, c.Token, work.Run, w.ID)
 
-		return refused
-	}
-	resp, result, err := d.fleet.exchange(call, w, w.request(invoke, dep, &correlation), args)
-	if refused != nil {
-		why := execution.Denied
-		if errors.Is(refused, execution.ErrNotReady) {
-			why = execution.Unavailable
-		}
-
-		return d.fail(ctx, c.Token, assignment, why, refused)
-	}
-	if err != nil {
-		return errors.Join(ErrReplyUnknown, err)
-	}
-	if call.Err() != nil || !time.Now().Before(until) {
-		d.fleet.rejected.Add(1)
-
-		return errors.Join(ErrReplyUnknown, ErrStale)
-	}
-
-	return d.finish(ctx, c.Token, assignment, resp.Status, result)
+	return d.invokeAssigned(ctx, c, work.Run, dep, w, assignment, args)
 }
 
 // Cancel is for an already authorized operator. Fence first, then interrupt
@@ -172,6 +136,63 @@ func (d *Dispatcher) Cancel(ctx context.Context, id execution.RunID, generation 
 	}
 
 	return ErrCancelUnknown
+}
+
+func (d *Dispatcher) invokeAssigned(ctx context.Context, c execution.Claim, run execution.Run, dep deployment,
+	w Worker, assignment execution.Assignment, args []byte,
+) error {
+	// Use the committed database timestamp, not a caller-supplied budget.
+	a, err := d.current(ctx, c.RunID, c.Generation)
+	if err != nil {
+		return errors.Join(err, d.store.FailAdmission(ctx, c.Token, assignment, uuid.Nil))
+	}
+	if a.Token != c.Token || a.WorkerID != w.ID || a.DispatchedAt == nil || a.FinishedAt != nil {
+		return execution.ErrConflict
+	}
+	correlation := bind(a, dep, run.TraceID)
+	until := time.UnixMilli(correlation.ExpiresAtMS)
+	if !time.Now().Before(until) {
+		return errors.Join(execution.ErrNotReady, d.store.FailAdmission(ctx, c.Token, assignment, uuid.Nil))
+	}
+	call, done := context.WithDeadline(ctx, until)
+	defer done()
+	// Assignment and TLS setup may have waited. No application bytes
+	// have been written if this synchronous check refuses the invocation.
+	var refused error
+	var admitted bool
+	w.beforeInvoke = func() error {
+		refused = d.checkInvocation(call, c.Token, run, w.ID)
+		admitted = refused == nil
+
+		return refused
+	}
+	resp, result, err := d.fleet.exchange(call, w, w.request(invoke, dep, &correlation), args)
+	if refused != nil {
+		if errors.Is(refused, execution.ErrHeld) {
+			return errors.Join(refused, d.store.Release(ctx, c.Token, assignment, uuid.Nil))
+		}
+		if errors.Is(refused, execution.ErrNotReady) {
+			return errors.Join(refused, d.store.FailAdmission(ctx, c.Token, assignment, uuid.Nil))
+		}
+
+		return d.fail(ctx, c.Token, assignment, execution.Denied, refused)
+	}
+	if err != nil {
+		// Dial, TLS and header failures precede beforeInvoke. After it
+		// succeeds even a failed first write can have reached the worker.
+		if !admitted {
+			return errors.Join(err, d.store.FailAdmission(ctx, c.Token, assignment, uuid.Nil))
+		}
+
+		return errors.Join(ErrReplyUnknown, err)
+	}
+	if call.Err() != nil || !time.Now().Before(until) {
+		d.fleet.rejected.Add(1)
+
+		return errors.Join(ErrReplyUnknown, ErrStale)
+	}
+
+	return d.finish(ctx, c.Token, assignment, resp.Status, result)
 }
 
 // A deployment can withdraw permission for new dispatches while an old
@@ -264,12 +285,14 @@ func (d *Dispatcher) checkInvocation(ctx context.Context, tok execution.Token, r
 }
 
 func (d *Dispatcher) beforeSend(ctx context.Context, c execution.Claim, err error) error {
-	why := execution.Unavailable
+	var why execution.Failure
 	switch {
 	case errors.Is(err, execution.ErrUnapproved), errors.Is(err, execution.ErrInactive):
 		why = execution.Denied
 	case errors.Is(err, execution.ErrInvalid), errors.Is(err, execution.ErrMismatch), errors.Is(err, ErrIncompatible):
 		why = execution.Rejected
+	default:
+		return errors.Join(err, d.store.FailAdmission(ctx, c.Token, execution.Assignment{}, uuid.Nil))
 	}
 
 	return d.fail(ctx, c.Token, execution.Assignment{}, why, err)

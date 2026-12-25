@@ -597,6 +597,36 @@ func TestOperatorLifecycle(t *testing.T) {
 	require.NotContains(t, f.log.String(), secret)
 }
 
+func TestOperatorHeldAttemptHistory(t *testing.T) {
+	t.Parallel()
+	ctx, f := t.Context(), newOperator(t)
+	generation := f.publish(t, trigger)
+	id := f.accept(t, trigger)
+	first, key := f.action(t, id)
+	require.NoError(t, f.store.BeginAction(ctx, first.Token, key))
+	paused, err := f.client.Pause(ctx, trigger, generation)
+	require.NoError(t, err)
+	_, err = f.registry.Active(ctx, f.snapshot.Trigger.Key)
+	require.ErrorIs(t, err, execution.ErrHeld)
+	require.NoError(t, f.store.Release(ctx, first.Token, execution.Assignment{}, key))
+
+	history, err := f.client.GetRun(ctx, id.ID, 1, 1)
+	require.NoError(t, err)
+	require.Len(t, history.Attempts, 1)
+	require.NotNil(t, history.Attempts[0].DispatchedAt)
+	require.Equal(t, "held", history.Attempts[0].Outcome)
+	require.NotNil(t, history.Run.Action)
+	require.Equal(t, execution.ActionPending, history.Run.Action.Status)
+
+	_, err = f.client.Resume(ctx, trigger, paused.Generation)
+	require.NoError(t, err)
+	next := f.claim(t, id)
+	require.Greater(t, next.Generation, first.Generation)
+	require.ErrorIs(t, f.store.FinishAction(ctx, first.Token, key, execution.Confirmed), execution.ErrConflict)
+	require.NoError(t, f.store.BeginAction(ctx, next.Token, key))
+	require.NoError(t, f.store.FinishAction(ctx, next.Token, key, execution.Confirmed))
+}
+
 func TestOperatorRetryBusyStream(t *testing.T) {
 	t.Parallel()
 	ctx, f := t.Context(), newOperator(t)

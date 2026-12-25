@@ -416,10 +416,33 @@ func assertInactive(t *testing.T, db *sql.DB, r execution.Registry, key executio
 
 func TestActiveRechecksSourceAfterVersionRead(t *testing.T) {
 	t.Parallel()
+	t.Run("expired", func(t *testing.T) {
+		t.Parallel()
+		_, err := readAcrossSourceChange(t, "UPDATE execution_triggers SET atom_until='-infinity'")
+		require.ErrorIs(t, err, execution.ErrInactive)
+	})
+	t.Run("paused", func(t *testing.T) {
+		t.Parallel()
+		_, err := readAcrossSourceChange(t, "UPDATE execution_triggers SET lifecycle='paused'")
+		require.ErrorIs(t, err, execution.ErrHeld)
+	})
+	t.Run("rollback", func(t *testing.T) {
+		t.Parallel()
+		current, err := readAcrossSourceChange(t, "UPDATE execution_triggers SET active_revision=active_revision-1")
+		require.NoError(t, err)
+		require.Equal(t, example(t), current)
+	})
+}
+
+func readAcrossSourceChange(t *testing.T, update string) (execution.Snapshot, error) {
+	t.Helper()
 	ctx, db, s := t.Context(), database(t), example(t)
 	key := s.Trigger.Key
 	r := registry(t, db, catalog{key: approval(s)}, ready)
-	publish(t, r, 0, s)
+	first := publish(t, r, 0, s)
+	s.Trigger.Revision++
+	s.Trigger.Inputs["limit"] = execution.Mapping{Value: jsontext.Value("100")}
+	publish(t, r, first.Generation, s)
 	tx, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
@@ -428,8 +451,10 @@ func TestActiveRechecksSourceAfterVersionRead(t *testing.T) {
 	_, err = tx.ExecContext(ctx, "LOCK TABLE execution_trigger_versions IN ACCESS EXCLUSIVE MODE")
 	require.NoError(t, err)
 	done := make(chan error, 1)
+	var snapshot execution.Snapshot
 	go func() {
-		_, err := r.Active(ctx, key)
+		var err error
+		snapshot, err = r.Active(ctx, key)
 		done <- err
 	}()
 	require.Eventually(t, func() bool {
@@ -438,10 +463,12 @@ func TestActiveRechecksSourceAfterVersionRead(t *testing.T) {
 
 		return err == nil && waiting
 	}, 3*time.Second, 10*time.Millisecond)
-	_, err = tx.ExecContext(ctx, "UPDATE execution_triggers SET atom_until='-infinity'")
+	_, err = tx.ExecContext(ctx, update)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
-	require.ErrorIs(t, <-done, execution.ErrInactive)
+	err = <-done
+
+	return snapshot, err
 }
 
 func TestAcceptAfterSourceLeaseExpiresDuringVersionRead(t *testing.T) {

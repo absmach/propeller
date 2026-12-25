@@ -118,10 +118,16 @@ func (f *fixture) refusals(t *testing.T, s *setup) {
 	require.NoError(t, err)
 	st, err = s.registry.SetLifecycle(ctx, s.Key, st.Generation, execution.Paused)
 	require.NoError(t, err)
-	require.ErrorIs(t, e.Apply(ctx, c), execution.ErrInactive)
-	s.check(t, c, execution.Failed, execution.ActionFailed)
+	require.ErrorIs(t, e.Apply(ctx, c), execution.ErrHeld)
+	held := s.check(t, c, execution.Applying, execution.ActionPending)
+	require.NotNil(t, held.DueAt)
+	require.Nil(t, held.LeaseUntil)
 	_, err = s.registry.SetLifecycle(ctx, s.Key, st.Generation, execution.Active)
 	require.NoError(t, err)
+	resumed := s.claim(t, execution.Apply)
+	require.Equal(t, c.RunID, resumed.RunID)
+	require.Equal(t, held.Action, s.check(t, resumed, execution.Applying, execution.ActionPending).Action)
+	require.NoError(t, s.store.Cancel(ctx, resumed.RunID, resumed.Generation))
 	c = s.pending(t, "unapproved")
 	s.Actions = nil
 	require.ErrorIs(t, e.Apply(ctx, c), execution.ErrUnapproved)
@@ -370,6 +376,30 @@ func (f *fixture) registered(t *testing.T) {
 	r := s.registration(d)
 	c := s.pending(t, "delivery")
 	e := s.load(t, r)
+	// A pause can be visible directly or masked by a read timeout on
+	// either side of the reservation. Only a new lease may send.
+	for _, failure := range []string{"", "pinned", "active"} {
+		e.registry = pauseBeforeSend{s.registry, failure}
+		want := execution.ErrHeld
+		if failure != "" {
+			want = authz.ErrUnavailable
+		}
+		require.ErrorIs(t, e.Apply(ctx, c), want)
+		require.Empty(t, d.sent)
+		require.Empty(t, d.reads)
+		held := s.check(t, c, execution.Applying, execution.ActionPending)
+		require.NotNil(t, held.DueAt)
+		require.Nil(t, held.LeaseUntil)
+		st, err := s.registry.Status(ctx, s.Key)
+		require.NoError(t, err)
+		_, err = s.registry.SetLifecycle(ctx, s.Key, st.Generation, execution.Active)
+		require.NoError(t, err)
+		require.ErrorIs(t, e.Apply(ctx, c), execution.ErrConflict)
+		c = s.claim(t, execution.Apply)
+		require.Equal(t, held.RunID, c.RunID)
+		require.Equal(t, held.Action, s.check(t, c, execution.Applying, execution.ActionPending).Action)
+	}
+	e = s.load(t, r)
 	require.ErrorIs(t, e.Apply(ctx, c), ErrUnknown)
 	s.check(t, c, execution.Uncertain, execution.ActionUncertain)
 	require.Len(t, d.sent, 1)
@@ -383,6 +413,35 @@ func (f *fixture) registered(t *testing.T) {
 	require.Equal(t, []Effect{d.sent[0], d.sent[0]}, d.reads)
 	s.check(t, c, execution.Succeeded, execution.ActionConfirmed)
 	t.Log("PASS registered destination, approved scalar payload, same attempt and key for read-only recovery")
+}
+
+type pauseBeforeSend struct {
+	execution.Registry
+
+	failure string
+}
+
+func (r pauseBeforeSend) Pinned(ctx context.Context, key execution.Key, revision int64) (execution.Snapshot, error) {
+	if r.failure == "pinned" {
+		return r.Active(ctx, key)
+	}
+
+	return r.Registry.Pinned(ctx, key, revision)
+}
+
+func (r pauseBeforeSend) Active(ctx context.Context, key execution.Key) (execution.Snapshot, error) {
+	st, err := r.Status(ctx, key)
+	if err != nil {
+		return execution.Snapshot{}, err
+	}
+	if _, err := r.SetLifecycle(ctx, key, st.Generation, execution.Paused); err != nil {
+		return execution.Snapshot{}, err
+	}
+	if r.failure != "" {
+		return execution.Snapshot{}, context.DeadlineExceeded
+	}
+
+	return r.Registry.Active(ctx, key)
 }
 
 type cancelAtReservation struct {

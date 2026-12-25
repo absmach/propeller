@@ -77,6 +77,13 @@ type responder func(request, []byte) (reply, []byte)
 
 func worker(t *testing.T, id string, respond responder) Worker {
 	t.Helper()
+	w, _ := stoppableWorker(t, id, respond)
+
+	return w
+}
+
+func stoppableWorker(t *testing.T, id string, respond responder) (route Worker, stop func()) {
+	t.Helper()
 	w, server := authority(t).pair(t, id)
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
 		MinVersion:   tls.VersionTLS13,
@@ -94,9 +101,10 @@ func worker(t *testing.T, id string, respond responder) Worker {
 			wg.Go(func() { serve(conn, respond) })
 		}
 	})
-	t.Cleanup(func() { _ = ln.Close(); wg.Wait() })
+	stop = sync.OnceFunc(func() { _ = ln.Close(); wg.Wait() })
+	t.Cleanup(stop)
 
-	return w
+	return w, stop
 }
 
 func serve(conn net.Conn, respond responder) {
