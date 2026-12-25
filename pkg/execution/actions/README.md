@@ -11,7 +11,10 @@ schema, unique constraints, roles and Cedar policies.
 
 This package starts no loops. Load it at startup only for a configured
 deployment. Provide the same store, registry and current approval catalog
-used by the claim loop. Fail startup on a loader error.
+used by the claim loop. Fail startup on a loader error. If every grant
+declares an empty action list, use `{"version":1,"templates":[]}` in the
+actions file. The array is required even for compute-only deployments.
+Manager checks every selectable output against its template at startup.
 
 ```go
 executor, err := actions.Load(path, store, registry, catalog, authority)

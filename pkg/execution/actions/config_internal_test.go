@@ -13,6 +13,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestComputeOnlyDeployment(t *testing.T) {
+	t.Parallel()
+	for _, raw := range []string{`{"version":1}`, `{"version":1,"templates":null}`, `{"version":1,"templates":{}}`} {
+		_, err := decode([]byte(raw), nil)
+		require.ErrorIs(t, err, ErrConfig)
+	}
+	index, err := decode([]byte(`{"version":1,"templates":[]}`), nil)
+	require.NoError(t, err)
+	require.Empty(t, index)
+	e := &Executor{templates: index}
+	require.NoError(t, e.CheckApproval(execution.Approval{}))
+	a := execution.Approval{Actions: []execution.Action{{ActionTemplate: "notify-v1", OutputID: "notice"}}}
+	require.ErrorIs(t, e.CheckApproval(a), ErrConfig)
+}
+
 func TestDeploymentBindings(t *testing.T) {
 	t.Parallel()
 	index, err := decode(readFile(t, "testdata/templates.json"), nil)
