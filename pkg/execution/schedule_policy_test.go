@@ -168,11 +168,16 @@ func TestSchedulePlanAndLongOutage(t *testing.T) {
 	cfg.Cron, cfg.Policy, cfg.CatchUpLimit = "* * * * *", execution.BoundedCatchUp, 3
 	m := scheduler(t, db, cfg)
 	saveSchedule(t, m, cfg, at.AddDate(-20, 0, 0))
+	// Earlier quarantined deadlines and future ones must both stay out
+	// of the bounded index scan for this tenant.
 	_, err := db.ExecContext(ctx, `INSERT INTO execution_schedules
-        (tenant,schedule_id,trigger_id,revision,actor,principal,zone,recurrence,policy,catch_up_limit,window_seconds,evaluated_at,next_due)
+        (tenant,schedule_id,trigger_id,revision,actor,principal,zone,recurrence,policy,catch_up_limit,window_seconds,
+         evaluated_at,next_due,blocked_at,blocked_reason)
         SELECT tenant,n::text,trigger_id,revision,actor,principal,zone,recurrence,policy,catch_up_limit,window_seconds,
-            $1::timestamptz, $1::timestamptz + n * interval '1 minute'
-        FROM execution_schedules CROSS JOIN generate_series(1,12000) n`, at)
+            evaluated_at - interval '1 day', CASE WHEN n<0 THEN next_due - interval '1 day'
+                ELSE $1::timestamptz + n * interval '1 minute' END,
+            CASE WHEN n<0 THEN $1::timestamptz END, CASE WHEN n<0 THEN 'invalid_schedule' ELSE '' END
+        FROM execution_schedules CROSS JOIN generate_series(-12000,12000) n WHERE n<>0`, at)
 	require.NoError(t, err)
 	_, err = db.ExecContext(ctx, "ANALYZE execution_schedules")
 	require.NoError(t, err)

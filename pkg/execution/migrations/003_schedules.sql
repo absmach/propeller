@@ -33,12 +33,19 @@ CREATE TABLE execution_schedules (
     window_seconds BIGINT NOT NULL CHECK (window_seconds >= 0),
     evaluated_at TIMESTAMPTZ NOT NULL,
     next_due TIMESTAMPTZ NOT NULL CHECK (next_due > evaluated_at),
+    blocked_reason TEXT NOT NULL DEFAULT '' CHECK (blocked_reason IN ('', 'invalid_schedule', 'retired')),
+    blocked_at TIMESTAMPTZ CHECK (blocked_at >= next_due),
+    CHECK ((blocked_reason = '') = (blocked_at IS NULL)),
     PRIMARY KEY (tenant, schedule_id),
     FOREIGN KEY (tenant, trigger_id, revision) REFERENCES execution_trigger_versions,
     CHECK (CASE WHEN policy = 'bounded' THEN catch_up_limit BETWEEN 1 AND 16 ELSE catch_up_limit = 0 END)
 );
 
-CREATE INDEX execution_schedules_due ON execution_schedules (tenant, next_due, schedule_id);
+-- Keep the original deadline as evidence without consuming a due-list slot.
+CREATE INDEX execution_schedules_due ON execution_schedules (tenant, next_due, schedule_id)
+    WHERE blocked_at IS NULL;
+CREATE INDEX execution_schedules_blocked ON execution_schedules (tenant, blocked_at, schedule_id)
+    WHERE blocked_at IS NOT NULL;
 
 -- Small permanent watermarks independent of receipt payload retention. An
 -- edit, rollback or cleanup cannot make an accepted UTC instant new again.
@@ -60,7 +67,7 @@ CREATE TABLE execution_schedule_gaps (
     revision BIGINT NOT NULL,
     gap_start TIMESTAMPTZ NOT NULL,
     gap_end TIMESTAMPTZ NOT NULL CHECK (gap_end > gap_start),
-    reason TEXT NOT NULL CHECK (reason IN ('skip', 'older', 'inactive', 'superseded', 'denied', 'edited')),
+    reason TEXT NOT NULL CHECK (reason IN ('skip', 'older', 'inactive', 'superseded', 'denied', 'edited', 'invalid_schedule')),
     PRIMARY KEY (tenant, schedule_id, gap_start),
     FOREIGN KEY (tenant, schedule_id) REFERENCES execution_schedules
 );

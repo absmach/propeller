@@ -8,9 +8,11 @@ import (
 )
 
 // ScheduleBatch reports the bounded scan and confirmed commits. OldestDue is
-// zero for an empty scan. Gaps counts intervals, not individual occurrences.
+// zero for an empty scan. Claimed counts advanced deadlines. Quarantined
+// and Retired count newly blocked rows. Gaps counts intervals.
 type ScheduleBatch struct {
 	Selected, Claimed, Gaps, Denied int
+	Quarantined, Retired            int
 	OldestDue                       time.Time
 	Accepted                        []RunID
 }
@@ -59,24 +61,26 @@ func (s *Scheduler) Tick(ctx context.Context, tenant string, limit int, now time
 		if err := ctx.Err(); err != nil {
 			return batch, err
 		}
-		work, err := s.prepare(ctx, list[i], now)
-		if err != nil {
-			failures = append(failures, err)
-
-			continue
-		}
+		work := scheduleWork{ScheduleStatus: list[i], now: now}
+		prepErr := work.prepare(ctx, s.auth)
 		var result ScheduleBatch
 		if err := s.store.transact(ctx, func(tx *sql.Tx) error {
-			return work.commit(ctx, tx, &result)
+			return work.commit(ctx, tx, &result, prepErr)
 		}); err != nil {
 			failures = append(failures, err)
 
 			continue
 		}
 		batch.Claimed += result.Claimed
+		batch.Quarantined += result.Quarantined
+		batch.Retired += result.Retired
 		batch.Gaps += result.Gaps
 		batch.Denied += result.Denied
 		batch.Accepted = append(batch.Accepted, result.Accepted...)
+	}
+
+	if batch.Quarantined > 0 {
+		failures = append(failures, ErrInvalid)
 	}
 
 	return batch, errors.Join(failures...)
@@ -90,47 +94,59 @@ type scheduleWork struct {
 	denied            map[time.Time]bool
 }
 
-func (s *Scheduler) prepare(ctx context.Context, cfg ScheduleStatus, now time.Time) (scheduleWork, error) {
-	spec, err := cfg.parse()
+func (w *scheduleWork) prepare(ctx context.Context, auth ScheduleAuthorizer) error {
+	spec, err := w.parse()
 	if err != nil {
-		return scheduleWork{}, err
+		return err
 	}
-	work := scheduleWork{ScheduleStatus: cfg, now: now, next: spec.next(now), denied: make(map[time.Time]bool)}
+	w.next = spec.next(w.now)
 	// A persisted deadline is also the lower bound of the suffix search.
 	// Fail closed if it no longer matches the calendar, e.g. after a tzdata change.
-	if !work.next.After(now) || !spec.next(cfg.NextDue.Add(-time.Second)).Equal(cfg.NextDue) {
-		return scheduleWork{}, ErrInvalid
+	if !w.next.After(w.now) || !spec.next(w.NextDue.Add(-time.Second)).Equal(w.NextDue) {
+		return ErrInvalid
 	}
-	work.due, work.gapEnd = spec.selectDue(cfg, now)
-	for _, at := range work.due {
-		err := s.auth.AuthorizeSchedule(ctx, ScheduleAccess{Operation: InvokeSchedule, Schedule: cfg.Schedule, IntendedAt: at})
+	w.due, w.gapEnd = spec.selectDue(w.ScheduleStatus, w.now)
+	w.denied = make(map[time.Time]bool)
+	for _, at := range w.due {
+		err := auth.AuthorizeSchedule(ctx, ScheduleAccess{Operation: InvokeSchedule, Schedule: w.Schedule, IntendedAt: at})
 		if errors.Is(err, ErrUnapproved) {
-			work.denied[at] = true
+			w.denied[at] = true
 		} else if err != nil {
-			return scheduleWork{}, ErrNotReady
+			return ErrNotReady
 		}
 	}
 
-	return work, nil
+	return nil
 }
 
-// Fence both races since the unlocked read. Edits increment generation and
-// another Manager's tick moves next_due. The registry lock then serializes
-// acceptance with trigger publication, pause and retirement.
-func (w scheduleWork) commit(ctx context.Context, tx *sql.Tx, batch *ScheduleBatch) error {
-	var id string
-	err := tx.QueryRowContext(ctx, `SELECT schedule_id FROM execution_schedules
-        WHERE tenant=$1 AND schedule_id=$2 AND generation=$3 AND next_due=$4
-        FOR UPDATE SKIP LOCKED`, w.Tenant, w.ID, w.Generation, w.NextDue).Scan(&id)
+// Recheck the generation, deadline and block state even on preparation
+// failure. A stale Manager must never quarantine a repaired schedule.
+func (w *scheduleWork) commit(ctx context.Context, tx *sql.Tx, batch *ScheduleBatch, prepErr error) error {
+	var lifecycle Lifecycle
+	err := tx.QueryRowContext(ctx, `SELECT t.lifecycle FROM execution_schedules s
+        JOIN execution_triggers t USING (tenant,trigger_id)
+        WHERE s.tenant=$1 AND s.schedule_id=$2 AND s.generation=$3 AND s.next_due=$4
+        AND s.blocked_at IS NULL FOR UPDATE OF s SKIP LOCKED FOR SHARE OF t`,
+		w.Tenant, w.ID, w.Generation, w.NextDue).Scan(&lifecycle)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	batch.Claimed++
+	switch {
+	case lifecycle == Retired:
+		return w.block(ctx, tx, batch, ScheduleRetired)
+	case errors.Is(prepErr, ErrInvalid):
+		return w.block(ctx, tx, batch, ScheduleInvalid)
+	case prepErr != nil:
+		return prepErr
+	}
+
 	active, err := ActiveInTx(ctx, tx, w.Key)
 	switch {
+	case errors.Is(err, ErrInvalid):
+		return w.block(ctx, tx, batch, ScheduleInvalid)
 	case errors.Is(err, ErrInactive):
 		err = w.skipAll(ctx, tx, batch, "inactive")
 	case err != nil:
@@ -138,7 +154,7 @@ func (w scheduleWork) commit(ctx context.Context, tx *sql.Tx, batch *ScheduleBat
 	case active.Trigger.Revision != w.Revision:
 		err = w.skipAll(ctx, tx, batch, "superseded")
 	case active.Trigger.RunAs != w.Principal || active.Trigger.Source != w.source():
-		return ErrUnapproved
+		return w.block(ctx, tx, batch, ScheduleInvalid)
 	default:
 		err = w.record(ctx, tx, batch)
 	}
@@ -146,17 +162,37 @@ func (w scheduleWork) commit(ctx context.Context, tx *sql.Tx, batch *ScheduleBat
 		return err
 	}
 
+	batch.Claimed++
+
 	return changed(tx.ExecContext(ctx, `UPDATE execution_schedules SET next_due=$3,evaluated_at=$4
         WHERE tenant=$1 AND schedule_id=$2`, w.Tenant, w.ID, w.next, w.now))
 }
 
-func (w scheduleWork) skipAll(ctx context.Context, tx *sql.Tx, batch *ScheduleBatch, reason string) error {
+// The locked row leaves the due index in the same commit as its gap.
+// Keep its deadline and pinned configuration intact for inspection.
+func (w *scheduleWork) block(ctx context.Context, tx *sql.Tx, batch *ScheduleBatch, reason ScheduleBlock) error {
+	gap := string(reason)
+	if reason == ScheduleRetired {
+		batch.Retired++
+		gap = "inactive"
+	} else {
+		batch.Quarantined++
+	}
+	if err := w.skipAll(ctx, tx, batch, gap); err != nil {
+		return err
+	}
+
+	return changed(tx.ExecContext(ctx, `UPDATE execution_schedules SET blocked_reason=$3,blocked_at=$4
+        WHERE tenant=$1 AND schedule_id=$2`, w.Tenant, w.ID, reason, w.now))
+}
+
+func (w *scheduleWork) skipAll(ctx context.Context, tx *sql.Tx, batch *ScheduleBatch, reason string) error {
 	batch.Gaps++
 
 	return w.gap(ctx, tx, w.NextDue, w.now.Add(time.Microsecond), reason)
 }
 
-func (w scheduleWork) record(ctx context.Context, tx *sql.Tx, batch *ScheduleBatch) error {
+func (w *scheduleWork) record(ctx context.Context, tx *sql.Tx, batch *ScheduleBatch) error {
 	if w.NextDue.Before(w.gapEnd) {
 		reason := "older"
 		if w.Policy == Skip {

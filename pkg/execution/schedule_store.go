@@ -8,13 +8,15 @@ import (
 )
 
 const scheduleColumns = `tenant,schedule_id,trigger_id,revision,generation,actor,principal,
-    zone,recurrence,policy,catch_up_limit,window_seconds,next_due`
+    zone,recurrence,policy,catch_up_limit,window_seconds,next_due,blocked_reason,blocked_at`
 
 func scanSchedule(row interface{ Scan(dest ...any) error }) (ScheduleStatus, error) {
 	var cfg ScheduleStatus
 	var seconds int64
+	var blocked sql.NullTime
 	err := row.Scan(&cfg.Tenant, &cfg.ID, &cfg.TriggerID, &cfg.Revision, &cfg.Generation,
-		&cfg.Actor, &cfg.Principal, &cfg.Zone, &cfg.Cron, &cfg.Policy, &cfg.CatchUpLimit, &seconds, &cfg.NextDue)
+		&cfg.Actor, &cfg.Principal, &cfg.Zone, &cfg.Cron, &cfg.Policy, &cfg.CatchUpLimit, &seconds, &cfg.NextDue,
+		&cfg.BlockedReason, &blocked)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ScheduleStatus{}, ErrNotFound
 	}
@@ -23,6 +25,7 @@ func scanSchedule(row interface{ Scan(dest ...any) error }) (ScheduleStatus, err
 	}
 	cfg.Window = time.Duration(seconds) * time.Second
 	cfg.NextDue = cfg.NextDue.UTC()
+	cfg.BlockedAt = blocked.Time.UTC()
 
 	return cfg, nil
 }
@@ -76,7 +79,8 @@ func (s *Scheduler) Save(ctx context.Context, cfg Schedule, expectedGeneration i
             (tenant,schedule_id,trigger_id,revision,actor,principal,zone,recurrence,policy,catch_up_limit,window_seconds,evaluated_at,next_due)
             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
             ON CONFLICT (tenant,schedule_id) DO UPDATE SET
-                generation=s.generation+1,revision=excluded.revision,actor=excluded.actor,principal=excluded.principal,
+                generation=s.generation+1,blocked_at=NULL,blocked_reason='',
+                revision=excluded.revision,actor=excluded.actor,principal=excluded.principal,
                 zone=excluded.zone,recurrence=excluded.recurrence,policy=excluded.policy,catch_up_limit=excluded.catch_up_limit,
                 window_seconds=excluded.window_seconds,evaluated_at=excluded.evaluated_at,next_due=excluded.next_due
             WHERE s.generation=$14`, cfg.Tenant, cfg.ID, cfg.TriggerID, cfg.Revision, cfg.Actor, cfg.Principal,
@@ -99,6 +103,20 @@ func (cfg Schedule) lockForEdit(ctx context.Context, tx *sql.Tx, expectedGenerat
 	if err != nil {
 		return err
 	}
+	if old.BlockedReason == ScheduleRetired {
+		return ErrInactive
+	}
+	if old.BlockedReason == ScheduleInvalid {
+		if now.Before(old.BlockedAt) {
+			return ErrConflict
+		}
+
+		// The quarantine already recorded the original deadline. Extend
+		// that same interval through repair, preserving its generation.
+		return changed(tx.ExecContext(ctx, `UPDATE execution_schedule_gaps SET gap_end=$5
+            WHERE tenant=$1 AND schedule_id=$2 AND generation=$3 AND gap_start=$4
+            AND reason='invalid_schedule'`, old.Tenant, old.ID, old.Generation, old.NextDue, now.Add(time.Microsecond)))
+	}
 	if old.NextDue.After(now) {
 		return nil
 	}
@@ -107,7 +125,7 @@ func (cfg Schedule) lockForEdit(ctx context.Context, tx *sql.Tx, expectedGenerat
 }
 
 const dueSchedulesSQL = `SELECT ` + scheduleColumns + ` FROM execution_schedules
-    WHERE tenant=$1 AND next_due <= $2 ORDER BY next_due,schedule_id LIMIT $3`
+    WHERE tenant=$1 AND blocked_at IS NULL AND next_due <= $2 ORDER BY next_due,schedule_id LIMIT $3`
 
 // Release the connection before authorization, even with a one-connection pool.
 func (s *Scheduler) due(ctx context.Context, tenant string, limit int, now time.Time) ([]ScheduleStatus, error) {

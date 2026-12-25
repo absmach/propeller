@@ -36,11 +36,20 @@ type Schedule struct {
 	Window           time.Duration // elapsed lookback, zero omits window fields
 }
 
+type ScheduleBlock string
+
+const (
+	ScheduleInvalid ScheduleBlock = "invalid_schedule"
+	ScheduleRetired ScheduleBlock = "retired"
+)
+
 type ScheduleStatus struct {
 	Schedule
 
-	Generation int64 // changes on edits, not ticks
-	NextDue    time.Time
+	Generation    int64     // changes on edits, not ticks
+	NextDue       time.Time // preserved while blocked
+	BlockedReason ScheduleBlock
+	BlockedAt     time.Time // zero while eligible
 }
 
 type ScheduleOperation string
