@@ -122,6 +122,63 @@ func TestSourceHoldDuringAssignment(t *testing.T) {
 	require.Zero(t, invoked.Load())
 }
 
+type interruptAssignment struct {
+	execution.Store
+
+	interrupt func() error
+}
+
+func (s interruptAssignment) Attempts(ctx context.Context, id execution.RunID, after int64, limit int) ([]execution.Attempt, error) {
+	if err := s.interrupt(); err != nil {
+		return nil, err
+	}
+
+	return s.Store.Attempts(ctx, id, after, limit)
+}
+
+func TestPauseDuringConnectionSetup(t *testing.T) {
+	t.Parallel()
+	for _, stage := range []string{"lookup", "dial"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+			ctx, db := t.Context(), database(t)
+			var calls atomic.Int32
+			w, stop := stoppableWorker(t, "worker-a", func(r request, _ []byte) (reply, []byte) {
+				if r.Method == invoke {
+					calls.Add(1)
+				}
+
+				return reply{Request: r, Status: "ready"}, nil
+			})
+			d := manager(t, db, w)
+			c := begin(t, d)
+			store := d.store
+			d.store = interruptAssignment{store, func() error {
+				_, err := db.ExecContext(ctx, "UPDATE execution_triggers SET lifecycle='paused'")
+				require.NoError(t, err)
+				if stage == "lookup" {
+					return context.DeadlineExceeded
+				}
+				stop()
+
+				return nil
+			}}
+			err := d.Dispatch(ctx, c)
+			require.Error(t, err)
+			require.NotErrorIs(t, err, ErrReplyUnknown)
+			require.Zero(t, calls.Load())
+			r, err := store.Get(ctx, c.RunID)
+			require.NoError(t, err)
+			require.Equal(t, execution.Queued, r.State)
+			require.Nil(t, r.LeaseUntil)
+			attempts, err := store.Attempts(ctx, c.RunID, 0, 1)
+			require.NoError(t, err)
+			require.Len(t, attempts, 1)
+			require.Equal(t, "held", attempts[0].Outcome)
+		})
+	}
+}
+
 func TestPauseBeforePublication(t *testing.T) {
 	t.Parallel()
 	ctx, db := t.Context(), database(t)

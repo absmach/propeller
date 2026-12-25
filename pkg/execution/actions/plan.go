@@ -84,7 +84,7 @@ func (e *Executor) prepare(ctx context.Context, w execution.Work) (*plan, error)
 	}
 	s, err := e.registry.Pinned(ctx, k, w.Revision)
 	if err != nil {
-		return nil, err
+		return nil, registryFailure(err)
 	}
 	if s.Trigger.Key != k || s.Trigger.Revision != w.Revision || s.Trigger.RunAs != w.Principal ||
 		s.TaskID != w.TaskID || s.Function.Digest != w.Digest || s.Function.ID != w.FunctionVersion ||
@@ -115,6 +115,19 @@ func (e *Executor) prepare(ctx context.Context, w execution.Work) (*plan, error)
 	}
 
 	return p, nil
+}
+
+// A failed registry read provides no authorization. Keep explicit decisions
+// distinct from temporary errors such as a database lock timeout.
+func registryFailure(err error) error {
+	switch {
+	case errors.Is(err, execution.ErrInactive), errors.Is(err, execution.ErrNotFound),
+		errors.Is(err, execution.ErrUnapproved), errors.Is(err, authz.ErrUnauthorized),
+		errors.Is(err, execution.ErrInvalid), errors.Is(err, execution.ErrMismatch):
+		return err
+	default:
+		return errors.Join(authz.ErrUnavailable, err)
+	}
 }
 
 func (e *Executor) review(ctx context.Context, s execution.Snapshot) error {

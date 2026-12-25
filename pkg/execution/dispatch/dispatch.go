@@ -89,50 +89,8 @@ func (d *Dispatcher) Dispatch(ctx context.Context, c execution.Claim) error {
 
 		return err
 	}
-	// Use the committed database timestamp, not a caller-supplied budget.
-	a, err := d.current(ctx, c.RunID, c.Generation)
-	if err != nil {
-		return err
-	}
-	if a.Token != c.Token || a.WorkerID != w.ID || a.DispatchedAt == nil || a.FinishedAt != nil {
-		return execution.ErrConflict
-	}
-	correlation := bind(a, dep, work.TraceID)
-	until := time.UnixMilli(correlation.ExpiresAtMS)
-	if !time.Now().Before(until) {
-		return errors.Join(execution.ErrNotReady, d.store.FailAdmission(ctx, c.Token, assignment, uuid.Nil))
-	}
-	call, done := context.WithDeadline(ctx, until)
-	defer done()
-	// Assignment and TLS setup may have waited. No application bytes
-	// have been written if this synchronous check refuses the invocation.
-	var refused error
-	w.beforeInvoke = func() error {
-		refused = d.checkInvocation(call, c.Token, work.Run, w.ID)
 
-		return refused
-	}
-	resp, result, err := d.fleet.exchange(call, w, w.request(invoke, dep, &correlation), args)
-	if refused != nil {
-		if errors.Is(refused, execution.ErrHeld) {
-			return errors.Join(refused, d.store.Release(ctx, c.Token, assignment, uuid.Nil))
-		}
-		if errors.Is(refused, execution.ErrNotReady) {
-			return errors.Join(refused, d.store.FailAdmission(ctx, c.Token, assignment, uuid.Nil))
-		}
-
-		return d.fail(ctx, c.Token, assignment, execution.Denied, refused)
-	}
-	if err != nil {
-		return errors.Join(ErrReplyUnknown, err)
-	}
-	if call.Err() != nil || !time.Now().Before(until) {
-		d.fleet.rejected.Add(1)
-
-		return errors.Join(ErrReplyUnknown, ErrStale)
-	}
-
-	return d.finish(ctx, c.Token, assignment, resp.Status, result)
+	return d.invokeAssigned(ctx, c, work.Run, dep, w, assignment, args)
 }
 
 // Cancel is for an already authorized operator. Fence first, then interrupt
@@ -178,6 +136,63 @@ func (d *Dispatcher) Cancel(ctx context.Context, id execution.RunID, generation 
 	}
 
 	return ErrCancelUnknown
+}
+
+func (d *Dispatcher) invokeAssigned(ctx context.Context, c execution.Claim, run execution.Run, dep deployment,
+	w Worker, assignment execution.Assignment, args []byte,
+) error {
+	// Use the committed database timestamp, not a caller-supplied budget.
+	a, err := d.current(ctx, c.RunID, c.Generation)
+	if err != nil {
+		return errors.Join(err, d.store.FailAdmission(ctx, c.Token, assignment, uuid.Nil))
+	}
+	if a.Token != c.Token || a.WorkerID != w.ID || a.DispatchedAt == nil || a.FinishedAt != nil {
+		return execution.ErrConflict
+	}
+	correlation := bind(a, dep, run.TraceID)
+	until := time.UnixMilli(correlation.ExpiresAtMS)
+	if !time.Now().Before(until) {
+		return errors.Join(execution.ErrNotReady, d.store.FailAdmission(ctx, c.Token, assignment, uuid.Nil))
+	}
+	call, done := context.WithDeadline(ctx, until)
+	defer done()
+	// Assignment and TLS setup may have waited. No application bytes
+	// have been written if this synchronous check refuses the invocation.
+	var refused error
+	var admitted bool
+	w.beforeInvoke = func() error {
+		refused = d.checkInvocation(call, c.Token, run, w.ID)
+		admitted = refused == nil
+
+		return refused
+	}
+	resp, result, err := d.fleet.exchange(call, w, w.request(invoke, dep, &correlation), args)
+	if refused != nil {
+		if errors.Is(refused, execution.ErrHeld) {
+			return errors.Join(refused, d.store.Release(ctx, c.Token, assignment, uuid.Nil))
+		}
+		if errors.Is(refused, execution.ErrNotReady) {
+			return errors.Join(refused, d.store.FailAdmission(ctx, c.Token, assignment, uuid.Nil))
+		}
+
+		return d.fail(ctx, c.Token, assignment, execution.Denied, refused)
+	}
+	if err != nil {
+		// Dial, TLS and header failures precede beforeInvoke. After it
+		// succeeds even a failed first write can have reached the worker.
+		if !admitted {
+			return errors.Join(err, d.store.FailAdmission(ctx, c.Token, assignment, uuid.Nil))
+		}
+
+		return errors.Join(ErrReplyUnknown, err)
+	}
+	if call.Err() != nil || !time.Now().Before(until) {
+		d.fleet.rejected.Add(1)
+
+		return errors.Join(ErrReplyUnknown, ErrStale)
+	}
+
+	return d.finish(ctx, c.Token, assignment, resp.Status, result)
 }
 
 // A deployment can withdraw permission for new dispatches while an old

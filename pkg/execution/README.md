@@ -188,7 +188,8 @@ reserved action key, using zero values before intent. This closes the
 attempt as `held`, refunds that lease against the stage limit and makes
 the run due again. Its next attempt gets a fresh generation and ID.
 An expired lease without an intent can be released during a hold too.
-If temporary authorization failure prevents the usual hold check,
+If a temporary authorization or registry read failure, an attempt lookup
+failure or a failed TLS connection prevents the usual hold check,
 `FailAdmission` checks the durable hold while closing the unsent attempt.
 It charges a retry only when no hold is present. Explicit denials retain
 their terminal outcome.

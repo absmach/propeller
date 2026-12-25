@@ -14,6 +14,8 @@ import (
 func (e *Executor) fail(ctx context.Context, c execution.Claim, err error) error {
 	why := execution.Rejected
 	switch {
+	case errors.Is(err, execution.ErrHeld):
+		return errors.Join(err, e.store.Release(ctx, c.Token, execution.Assignment{}, uuid.Nil))
 	case errors.Is(err, authz.ErrUnavailable), errors.Is(err, execution.ErrNotReady):
 		return errors.Join(err, e.store.FailAdmission(ctx, c.Token, execution.Assignment{}, uuid.Nil))
 	case errors.Is(err, execution.ErrUnapproved), errors.Is(err, authz.ErrUnauthorized), errors.Is(err, execution.ErrInactive):
@@ -137,7 +139,7 @@ func (e *Executor) deliver(ctx context.Context, c execution.Claim, p *plan, body
 		return execution.Refused, execution.ErrInactive
 	}
 	if err != nil {
-		return execution.NotSent, err
+		return authorizationFailure(registryFailure(err))
 	}
 	if p.guard != nil && active.Trigger.Revision != p.work.Revision {
 		return execution.Refused, execution.ErrInactive
