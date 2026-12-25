@@ -1,0 +1,24 @@
+entity Telemetry in [Tenant] { tenant: Tenant, name: String };
+action "publish", "subscribe" appliesTo { principal: [Device, ServiceAccount], resource: [Telemetry] };
+
+entity Rule in [Tenant] {
+  tenant: Tenant, @revision version: Long, owner: ServiceAccount,
+  enabled: Bool, threshold: Long
+};
+
+// Each breach is an independent alarm. Acknowledging it appends immutable
+// state rather than overwriting the evidence used during reconciliation.
+entity Alarm in [Tenant] {
+  tenant: Tenant, @revision version: Long, @unique businessKey: String,
+  rule: Rule, observed: Long, reading: Long, threshold: Long,
+  actor: String, principal: String, eventId: String
+};
+entity Transition in [Tenant] {
+  tenant: Tenant, @unique businessKey: String, alarm: Alarm, kind: String
+};
+entity Delivery in [Tenant] {
+  tenant: Tenant, @unique businessKey: String, alarm: Alarm, approved: Bool
+};
+entity Acknowledgement in [Tenant] {
+  tenant: Tenant, @unique businessKey: String, alarm: Alarm, acknowledgedBy: Human
+};

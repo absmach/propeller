@@ -1,0 +1,20 @@
+[
+  {
+    "op": "create", "model": "Alarm", "uniqueKey": "businessKey",
+    "values": {
+      "reading": {"from": "argument.reading"},
+      "threshold": {"from": "argument.limit"},
+      "actor": {"from": "actor"},
+      "principal": {"from": "principal"},
+      "eventId": {"from": "eventId"}
+    }
+  },
+  {
+    "op": "create", "model": "Transition", "uniqueKey": "businessKey",
+    "values": {"alarm": {"created": 0}, "kind": {"value": "opened"}}
+  },
+  {
+    "op": "create", "model": "Delivery", "uniqueKey": "businessKey",
+    "values": {"alarm": {"created": 0}, "approved": {"from": "result"}}
+  }
+]
