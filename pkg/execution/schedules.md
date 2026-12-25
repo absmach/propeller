@@ -62,18 +62,31 @@ explicitly and deny unknown ones.
 | `InvokeSchedule` | Recheck the service scope and current invocation rights for the saved actor, principal, exact binding and intended UTC time. Use a bounded timeout. |
 
 No external authorization call holds a database connection or row lock.
-An explicit invocation denial (`execution.ErrUnapproved`) records a denied gap.
-Other invocation errors return `ErrNotReady` and leave the schedule due for
-retry. Failure to authorize configuration, inspection or polling stops that
-operation. Never trust incoming event metadata as a schedule source. Restrict
-raw ledger access to authenticated adapters.
+The due scan reads lifecycle, revision and resume time as a hint to avoid
+unnecessary calls. The Manager checks permissions for each potentially
+eligible instant separately. Under the claim lock it checks eligibility
+again. Only decisions for the current binding at or after the latest resume
+cutoff matter. Provider failures cannot prevent inactive or superseded gaps.
 
-Workers receive the original actor, the approved principal and pinned inputs
-via the standard ledger. Reauthorize access when dispatching, reading private
-data, retrying and applying actions. The acceptance decision cannot guarantee
-that a later read or write is still allowed. Use the existing lease, attempt,
-result, action key and reconciliation contracts. A Manager service account
-does not supply application rights.
+An explicit invocation denial (`execution.ErrUnapproved`) records a denied
+gap. A missing decision or any other provider error for an eligible instant
+defers that schedule as a unit. The Manager commits only a retry deadline
+five seconds after the poll time. It reports `ErrNotReady` and increments
+`ScheduleBatch.Deferred`. Other schedules can still commit in the same poll.
+The original `NextDue`, generation and identities stay pinned. The next
+eligible poll reapplies the missed-run policy to the original backlog and
+checks all applicable permissions afresh. A delay past the on-time minute
+can still cause a `Skip` occurrence to be skipped. No grants are cached.
+
+Failure to authorize configuration, inspection or polling stops that operation.
+Never trust incoming event metadata as a schedule source. Restrict raw ledger
+access to authenticated adapters. Workers receive the original actor, approved
+principal and pinned inputs through the standard ledger. Reauthorize dispatch,
+private reads and retries. Recheck current rights immediately before applying
+each effect, even after a successful scheduling check. Enforce destination
+guards at the write itself. Use the existing lease, attempt, result, action
+key and reconciliation contracts. A Manager service account does not supply
+application rights.
 
 ## Time, recovery and edits
 
@@ -118,16 +131,18 @@ revision after an edit.
 | `BoundedCatchUp` | Accept the latest `CatchUpLimit` occurrences in chronological order, from 1 through 16. |
 
 Leave `CatchUpLimit` zero for the first two policies. Each poll selects at most
-`limit` schedules (1–64) by tenant and earliest deadline. A binary search using
-cron's next occurrence finds the retained suffix without enumerating an outage.
-The next deadline is strictly after the poll time. No worker or sleep is held
-for a future occurrence or retry.
+`limit` schedules (1–64) per tenant. The index orders rows by `RetryAt` when
+deferred and by `NextDue` otherwise. This puts a failed batch behind work
+already due, even when the poll interval exceeds five seconds. Binary search
+finds the retained suffix without enumerating an outage. No worker or sleep
+is held for a future occurrence or retry.
 
 Each row is claimed separately with `FOR UPDATE SKIP LOCKED` after preparation.
 Even if preparation failed, the transaction checks the generation, original
-deadline and absence of a block, then checks lifecycle under a shared registry
-lock. Quarantine and its gap commit together. A concurrent edit or block fences
-a Manager that prepared work using an older calendar. For eligible schedules,
+deadline, retry deadline and absence of a block. It checks lifecycle and
+resume time under a shared registry lock. Quarantine and its gap commit
+together. A concurrent edit or block fences a Manager that prepared work
+using an older calendar. For eligible schedules,
 the Manager verifies the active revision, source and principal. In one
 transaction the Manager records any omitted prefix, reserves unique
 `(tenant, schedule_id, intended_at)` keys, calls `AcceptInTx` for the retained
@@ -186,12 +201,12 @@ pinned and require explicit cancellation if they must never resume.
 
 Keep at least one Manager polling per tenant. For `Skip`, size the batch and
 poll interval to drain the busiest minute within that minute, including
-authorization latency. More Managers can race safely. A locked row or
-transient authorization outage can consume a slot on successive polls.
-Investigate persistent errors and oldest-due age. The synchronous observer
-receives `ScheduleBatch` and an error on each tick. Track selected rows,
-advanced deadlines (`Claimed`), newly blocked rows (`Quarantined` and `Retired`), accepted and denied occurrences,
-gap intervals, poll errors and the age of nonzero `OldestDue`. Do not log
+authorization latency. More Managers can race safely. Investigate persistent
+errors and oldest-due age. The synchronous observer receives `ScheduleBatch`
+and an error on each tick. Track selected rows, advanced deadlines (`Claimed`),
+newly blocked rows (`Quarantined` and `Retired`), retries (`Deferred`), accepted
+and denied occurrences, gap intervals, poll errors and the age of nonzero
+`OldestDue`, the earliest intended time among selected schedules. Do not log
 private configuration, arguments, raw database errors or provider responses.
 
 For authorized operators, these tenant-scoped queries show eligible overdue
@@ -200,10 +215,11 @@ work, blocked schedules and the latest half-open gap intervals. Reasons are
 One gap may represent many occurrences.
 
 ```sql
-SELECT schedule_id, next_due, statement_timestamp() - next_due AS overdue
+SELECT schedule_id, next_due, retry_at, statement_timestamp() - next_due AS overdue
 FROM execution_schedules
-WHERE tenant = $1 AND blocked_at IS NULL AND next_due <= statement_timestamp()
-ORDER BY next_due, schedule_id LIMIT 64;
+WHERE tenant = $1 AND blocked_at IS NULL
+  AND COALESCE(retry_at, next_due) <= statement_timestamp()
+ORDER BY COALESCE(retry_at, next_due), schedule_id LIMIT 64;
 
 SELECT schedule_id, generation, revision, next_due, blocked_at, blocked_reason
 FROM execution_schedules
@@ -216,9 +232,17 @@ WHERE tenant = $1 AND schedule_id = $2
 ORDER BY gap_start DESC LIMIT 64;
 ```
 
-For rollback, pause the trigger, stop the loop and handle outstanding runs
-through the ledger. Keep the migrated tables and occurrence keys intact.
-Restart with the same schedule IDs and inspect overdue work before resuming.
+### Rolling back scheduling
+
+Pause the trigger, stop the scheduler loop and handle outstanding runs through
+the ledger. Keep a Manager binary that recognizes migration 003 for durable
+startup. The storage factory runs migrations on every durable startup, and
+a binary containing only 001 and 002 fails on an upgraded database with
+`003_schedules.sql: unknown migration in database`. Already-running older
+registry clients can still resume a trigger because the PostgreSQL trigger
+records the cutoff. Preserve the migration ledger, migrated tables and
+occurrence keys. Restart with the same schedule IDs and inspect overdue
+work before resuming.
 
 Set `PROPELLER_EXECUTION_TEST_DSN` to an isolated PostgreSQL test database with
 schema creation privileges. Each database test uses a random schema. Without

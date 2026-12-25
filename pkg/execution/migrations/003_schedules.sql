@@ -33,8 +33,10 @@ CREATE TABLE execution_schedules (
     window_seconds BIGINT NOT NULL CHECK (window_seconds >= 0),
     evaluated_at TIMESTAMPTZ NOT NULL,
     next_due TIMESTAMPTZ NOT NULL CHECK (next_due > evaluated_at),
+    retry_at TIMESTAMPTZ CHECK (retry_at > next_due),
     blocked_reason TEXT NOT NULL DEFAULT '' CHECK (blocked_reason IN ('', 'invalid_schedule', 'retired')),
     blocked_at TIMESTAMPTZ CHECK (blocked_at >= next_due),
+    CHECK (blocked_at IS NULL OR retry_at IS NULL),
     CHECK ((blocked_reason = '') = (blocked_at IS NULL)),
     PRIMARY KEY (tenant, schedule_id),
     FOREIGN KEY (tenant, trigger_id, revision) REFERENCES execution_trigger_versions,
@@ -42,7 +44,8 @@ CREATE TABLE execution_schedules (
 );
 
 -- Keep the original deadline as evidence without consuming a due-list slot.
-CREATE INDEX execution_schedules_due ON execution_schedules (tenant, next_due, schedule_id)
+-- Order retries by eligibility, preserving next_due as the intended instant.
+CREATE INDEX execution_schedules_due ON execution_schedules (tenant, (COALESCE(retry_at, next_due)), schedule_id)
     WHERE blocked_at IS NULL;
 CREATE INDEX execution_schedules_blocked ON execution_schedules (tenant, blocked_at, schedule_id)
     WHERE blocked_at IS NOT NULL;

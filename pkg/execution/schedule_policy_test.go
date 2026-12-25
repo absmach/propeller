@@ -113,14 +113,17 @@ func TestScheduleAuthorization(t *testing.T) {
 	require.NoError(t, err)
 	bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	_, err = guarded.Tick(bounded, cfg.Tenant, 1, at)
+	deferred, err := guarded.Tick(bounded, cfg.Tenant, 1, at)
+	require.Equal(t, 1, deferred.Deferred)
 	require.ErrorIs(t, err, execution.ErrNotReady)
 	require.NotContains(t, err.Error(), "private")
 	got, err := m.Status(ctx, cfg.Tenant, cfg.ID)
 	require.NoError(t, err)
+	initial.RetryAt = at.Add(5 * time.Second)
 	require.Equal(t, initial, got)
+	require.Zero(t, tick(t, m, cfg, got.RetryAt.Add(-time.Microsecond)).Selected)
 	decision = execution.ErrUnapproved
-	denied, err := guarded.Tick(bounded, cfg.Tenant, 1, at)
+	denied, err := guarded.Tick(bounded, cfg.Tenant, 1, got.RetryAt)
 	require.NoError(t, err)
 	require.Equal(t, 1, denied.Denied)
 	require.Equal(t, 1, denied.Gaps)
@@ -168,16 +171,18 @@ func TestSchedulePlanAndLongOutage(t *testing.T) {
 	cfg.Cron, cfg.Policy, cfg.CatchUpLimit = "* * * * *", execution.BoundedCatchUp, 3
 	m := scheduler(t, db, cfg)
 	saveSchedule(t, m, cfg, at.AddDate(-20, 0, 0))
-	// Earlier quarantined deadlines and future ones must both stay out
+	// Earlier quarantined, deferred and future deadlines must stay out
 	// of the bounded index scan for this tenant.
 	_, err := db.ExecContext(ctx, `INSERT INTO execution_schedules
         (tenant,schedule_id,trigger_id,revision,actor,principal,zone,recurrence,policy,catch_up_limit,window_seconds,
-         evaluated_at,next_due,blocked_at,blocked_reason)
+         evaluated_at,next_due,retry_at,blocked_at,blocked_reason)
         SELECT tenant,n::text,trigger_id,revision,actor,principal,zone,recurrence,policy,catch_up_limit,window_seconds,
             evaluated_at - interval '1 day', CASE WHEN n<0 THEN next_due - interval '1 day'
                 ELSE $1::timestamptz + n * interval '1 minute' END,
-            CASE WHEN n<0 THEN $1::timestamptz END, CASE WHEN n<0 THEN 'invalid_schedule' ELSE '' END
-        FROM execution_schedules CROSS JOIN generate_series(-12000,12000) n WHERE n<>0`, at)
+            CASE WHEN n < -12000 THEN $1::timestamptz + interval '5 seconds' END,
+            CASE WHEN n BETWEEN -12000 AND -1 THEN $1::timestamptz END,
+            CASE WHEN n BETWEEN -12000 AND -1 THEN 'invalid_schedule' ELSE '' END
+        FROM execution_schedules CROSS JOIN generate_series(-24000,12000) n WHERE n<>0`, at)
 	require.NoError(t, err)
 	_, err = db.ExecContext(ctx, "ANALYZE execution_schedules")
 	require.NoError(t, err)

@@ -8,15 +8,19 @@ import (
 )
 
 const scheduleColumns = `tenant,schedule_id,trigger_id,revision,generation,actor,principal,
-    zone,recurrence,policy,catch_up_limit,window_seconds,next_due,blocked_reason,blocked_at`
+    zone,recurrence,policy,catch_up_limit,window_seconds,next_due,retry_at,blocked_reason,blocked_at`
 
-func scanSchedule(row interface{ Scan(dest ...any) error }) (ScheduleStatus, error) {
+func scanSchedule(row interface{ Scan(dest ...any) error }, extra ...any) (ScheduleStatus, error) {
 	var cfg ScheduleStatus
 	var seconds int64
-	var blocked sql.NullTime
-	err := row.Scan(&cfg.Tenant, &cfg.ID, &cfg.TriggerID, &cfg.Revision, &cfg.Generation,
+	var retry, blocked sql.NullTime
+	fields := make([]any, 0, 16+len(extra)) // scheduleColumns plus optional scan projections
+	fields = append(fields,
+		&cfg.Tenant, &cfg.ID, &cfg.TriggerID, &cfg.Revision, &cfg.Generation,
 		&cfg.Actor, &cfg.Principal, &cfg.Zone, &cfg.Cron, &cfg.Policy, &cfg.CatchUpLimit, &seconds, &cfg.NextDue,
-		&cfg.BlockedReason, &blocked)
+		&retry, &cfg.BlockedReason, &blocked,
+	)
+	err := row.Scan(append(fields, extra...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ScheduleStatus{}, ErrNotFound
 	}
@@ -26,6 +30,7 @@ func scanSchedule(row interface{ Scan(dest ...any) error }) (ScheduleStatus, err
 	cfg.Window = time.Duration(seconds) * time.Second
 	cfg.NextDue = cfg.NextDue.UTC()
 	cfg.BlockedAt = blocked.Time.UTC()
+	cfg.RetryAt = retry.Time.UTC()
 
 	return cfg, nil
 }
@@ -79,7 +84,7 @@ func (s *Scheduler) Save(ctx context.Context, cfg Schedule, expectedGeneration i
             (tenant,schedule_id,trigger_id,revision,actor,principal,zone,recurrence,policy,catch_up_limit,window_seconds,evaluated_at,next_due)
             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
             ON CONFLICT (tenant,schedule_id) DO UPDATE SET
-                generation=s.generation+1,blocked_at=NULL,blocked_reason='',
+                generation=s.generation+1,retry_at=NULL,blocked_at=NULL,blocked_reason='',
                 revision=excluded.revision,actor=excluded.actor,principal=excluded.principal,
                 zone=excluded.zone,recurrence=excluded.recurrence,policy=excluded.policy,catch_up_limit=excluded.catch_up_limit,
                 window_seconds=excluded.window_seconds,evaluated_at=excluded.evaluated_at,next_due=excluded.next_due
@@ -124,23 +129,32 @@ func (cfg Schedule) lockForEdit(ctx context.Context, tx *sql.Tx, expectedGenerat
 	return old.gap(ctx, tx, old.NextDue, now.Add(time.Microsecond), "edited")
 }
 
-const dueSchedulesSQL = `SELECT ` + scheduleColumns + ` FROM execution_schedules
-    WHERE tenant=$1 AND blocked_at IS NULL AND next_due <= $2 ORDER BY next_due,schedule_id LIMIT $3`
+// Only the bounded due rows need a registry lookup. The eligibility hint
+// avoids remote checks for work already known to be inactive. It never
+// grants permission. The claim checks the locked registry state again.
+const dueSchedulesSQL = `SELECT ` + scheduleColumns + `,
+    (SELECT GREATEST(s.next_due,t.resumed_at) FROM execution_triggers t
+     WHERE t.tenant=s.tenant AND t.trigger_id=s.trigger_id AND t.lifecycle='active'
+     AND t.active_revision=s.revision) AS eligible_from
+    FROM execution_schedules s
+    WHERE tenant=$1 AND blocked_at IS NULL AND COALESCE(retry_at,next_due) <= $2
+    ORDER BY COALESCE(retry_at,next_due),schedule_id LIMIT $3`
 
 // Release the connection before authorization, even with a one-connection pool.
-func (s *Scheduler) due(ctx context.Context, tenant string, limit int, now time.Time) ([]ScheduleStatus, error) {
+func (s *Scheduler) due(ctx context.Context, tenant string, limit int, now time.Time) ([]scheduleWork, error) {
 	rows, err := s.store.db.QueryContext(ctx, dueSchedulesSQL, tenant, now, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var list []ScheduleStatus
+	var list []scheduleWork
 	for rows.Next() {
-		cfg, err := scanSchedule(rows)
+		var eligible sql.NullTime
+		cfg, err := scanSchedule(rows, &eligible)
 		if err != nil {
 			return nil, err
 		}
-		list = append(list, cfg)
+		list = append(list, scheduleWork{ScheduleStatus: cfg, now: now, eligibleFrom: eligible})
 	}
 
 	return list, rows.Err()

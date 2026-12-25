@@ -47,7 +47,8 @@ type ScheduleStatus struct {
 	Schedule
 
 	Generation    int64     // changes on edits, not ticks
-	NextDue       time.Time // preserved while blocked
+	NextDue       time.Time // intended occurrence, preserved across authorization retries
+	RetryAt       time.Time // zero unless a provider check is deferred
 	BlockedReason ScheduleBlock
 	BlockedAt     time.Time // zero while eligible
 }

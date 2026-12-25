@@ -7,12 +7,15 @@ import (
 	"time"
 )
 
+const scheduleAuthRetry = 5 * time.Second
+
 // ScheduleBatch reports the bounded scan and confirmed commits. OldestDue is
 // zero for an empty scan. Claimed counts advanced deadlines. Quarantined
-// and Retired count newly blocked rows. Gaps counts intervals.
+// and Retired count newly blocked rows. Deferred counts schedules waiting
+// for authorization retry. Gaps counts intervals.
 type ScheduleBatch struct {
 	Selected, Claimed, Gaps, Denied int
-	Quarantined, Retired            int
+	Quarantined, Retired, Deferred  int
 	OldestDue                       time.Time
 	Accepted                        []RunID
 }
@@ -53,15 +56,17 @@ func (s *Scheduler) Tick(ctx context.Context, tenant string, limit int, now time
 		return ScheduleBatch{}, err
 	}
 	batch := ScheduleBatch{Selected: len(list)}
-	if len(list) > 0 {
-		batch.OldestDue = list[0].NextDue
+	for i := range list {
+		if batch.OldestDue.IsZero() || list[i].NextDue.Before(batch.OldestDue) {
+			batch.OldestDue = list[i].NextDue
+		}
 	}
 	var failures []error
 	for i := range list {
 		if err := ctx.Err(); err != nil {
 			return batch, err
 		}
-		work := scheduleWork{ScheduleStatus: list[i], now: now}
+		work := &list[i]
 		prepErr := work.prepare(ctx, s.auth)
 		var result ScheduleBatch
 		if err := s.store.transact(ctx, func(tx *sql.Tx) error {
@@ -74,11 +79,15 @@ func (s *Scheduler) Tick(ctx context.Context, tenant string, limit int, now time
 		batch.Claimed += result.Claimed
 		batch.Quarantined += result.Quarantined
 		batch.Retired += result.Retired
+		batch.Deferred += result.Deferred
 		batch.Gaps += result.Gaps
 		batch.Denied += result.Denied
 		batch.Accepted = append(batch.Accepted, result.Accepted...)
 	}
 
+	if batch.Deferred > 0 {
+		failures = append(failures, ErrNotReady)
+	}
 	if batch.Quarantined > 0 {
 		failures = append(failures, ErrInvalid)
 	}
@@ -86,12 +95,22 @@ func (s *Scheduler) Tick(ctx context.Context, tenant string, limit int, now time
 	return batch, errors.Join(failures...)
 }
 
+type invokeDecision uint8
+
+const (
+	// A missing decision and a provider failure both require a fresh check.
+	invokeUnavailable invokeDecision = iota
+	invokeAllowed
+	invokeDenied
+)
+
 type scheduleWork struct {
 	ScheduleStatus
 
 	now, next, gapEnd time.Time
 	due               []time.Time
-	denied            map[time.Time]bool
+	eligibleFrom      sql.NullTime
+	decisions         map[time.Time]invokeDecision
 }
 
 func (w *scheduleWork) prepare(ctx context.Context, auth ScheduleAuthorizer) error {
@@ -106,13 +125,19 @@ func (w *scheduleWork) prepare(ctx context.Context, auth ScheduleAuthorizer) err
 		return ErrInvalid
 	}
 	w.due, w.gapEnd = spec.selectDue(w.ScheduleStatus, w.now)
-	w.denied = make(map[time.Time]bool)
+	w.decisions = make(map[time.Time]invokeDecision, len(w.due))
 	for _, at := range w.due {
+		if !w.eligibleFrom.Valid || at.Before(w.eligibleFrom.Time) {
+			continue
+		}
 		err := auth.AuthorizeSchedule(ctx, ScheduleAccess{Operation: InvokeSchedule, Schedule: w.Schedule, IntendedAt: at})
-		if errors.Is(err, ErrUnapproved) {
-			w.denied[at] = true
-		} else if err != nil {
-			return ErrNotReady
+		switch {
+		case err == nil:
+			w.decisions[at] = invokeAllowed
+		case errors.Is(err, ErrUnapproved):
+			w.decisions[at] = invokeDenied
+		default:
+			w.decisions[at] = invokeUnavailable
 		}
 	}
 
@@ -123,11 +148,14 @@ func (w *scheduleWork) prepare(ctx context.Context, auth ScheduleAuthorizer) err
 // failure. A stale Manager must never quarantine a repaired schedule.
 func (w *scheduleWork) commit(ctx context.Context, tx *sql.Tx, batch *ScheduleBatch, prepErr error) error {
 	var lifecycle Lifecycle
-	err := tx.QueryRowContext(ctx, `SELECT t.lifecycle FROM execution_schedules s
+	var resumed sql.NullTime
+	retry := sql.NullTime{Time: w.RetryAt, Valid: !w.RetryAt.IsZero()}
+	err := tx.QueryRowContext(ctx, `SELECT t.lifecycle,t.resumed_at FROM execution_schedules s
         JOIN execution_triggers t USING (tenant,trigger_id)
         WHERE s.tenant=$1 AND s.schedule_id=$2 AND s.generation=$3 AND s.next_due=$4
-        AND s.blocked_at IS NULL FOR UPDATE OF s SKIP LOCKED FOR SHARE OF t`,
-		w.Tenant, w.ID, w.Generation, w.NextDue).Scan(&lifecycle)
+        AND s.retry_at IS NOT DISTINCT FROM $5 AND s.blocked_at IS NULL
+        FOR UPDATE OF s SKIP LOCKED FOR SHARE OF t`,
+		w.Tenant, w.ID, w.Generation, w.NextDue, retry).Scan(&lifecycle, &resumed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -155,8 +183,15 @@ func (w *scheduleWork) commit(ctx context.Context, tx *sql.Tx, batch *ScheduleBa
 		err = w.skipAll(ctx, tx, batch, "superseded")
 	case active.Trigger.RunAs != w.Principal || active.Trigger.Source != w.source():
 		return w.block(ctx, tx, batch, ScheduleInvalid)
+	case w.needsRetry(resumed):
+		// Commit only the retry deadline. No run, gap or durable permission
+		// decision is made until every eligible check has a definite answer.
+		batch.Deferred++
+
+		return changed(tx.ExecContext(ctx, `UPDATE execution_schedules SET retry_at=$3
+            WHERE tenant=$1 AND schedule_id=$2`, w.Tenant, w.ID, w.now.Add(scheduleAuthRetry)))
 	default:
-		err = w.record(ctx, tx, batch)
+		err = w.record(ctx, tx, batch, resumed)
 	}
 	if err != nil {
 		return err
@@ -164,7 +199,7 @@ func (w *scheduleWork) commit(ctx context.Context, tx *sql.Tx, batch *ScheduleBa
 
 	batch.Claimed++
 
-	return changed(tx.ExecContext(ctx, `UPDATE execution_schedules SET next_due=$3,evaluated_at=$4
+	return changed(tx.ExecContext(ctx, `UPDATE execution_schedules SET next_due=$3,evaluated_at=$4,retry_at=NULL
         WHERE tenant=$1 AND schedule_id=$2`, w.Tenant, w.ID, w.next, w.now))
 }
 
@@ -182,7 +217,7 @@ func (w *scheduleWork) block(ctx context.Context, tx *sql.Tx, batch *ScheduleBat
 		return err
 	}
 
-	return changed(tx.ExecContext(ctx, `UPDATE execution_schedules SET blocked_reason=$3,blocked_at=$4
+	return changed(tx.ExecContext(ctx, `UPDATE execution_schedules SET blocked_reason=$3,blocked_at=$4,retry_at=NULL
         WHERE tenant=$1 AND schedule_id=$2`, w.Tenant, w.ID, reason, w.now))
 }
 
@@ -192,7 +227,20 @@ func (w *scheduleWork) skipAll(ctx context.Context, tx *sql.Tx, batch *ScheduleB
 	return w.gap(ctx, tx, w.NextDue, w.now.Add(time.Microsecond), reason)
 }
 
-func (w *scheduleWork) record(ctx context.Context, tx *sql.Tx, batch *ScheduleBatch) error {
+// Evaluate provider failures only after locking the current lifecycle,
+// revision and resume cutoff. A concurrent resume can invalidate either
+// an earlier grant or the unlocked hint that a check could be skipped.
+func (w *scheduleWork) needsRetry(resumed sql.NullTime) bool {
+	for _, at := range w.due {
+		if (!resumed.Valid || !at.Before(resumed.Time)) && w.decisions[at] == invokeUnavailable {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (w *scheduleWork) record(ctx context.Context, tx *sql.Tx, batch *ScheduleBatch, resumed sql.NullTime) error {
 	if w.NextDue.Before(w.gapEnd) {
 		reason := "older"
 		if w.Policy == Skip {
@@ -203,15 +251,8 @@ func (w *scheduleWork) record(ctx context.Context, tx *sql.Tx, batch *ScheduleBa
 		}
 		batch.Gaps++
 	}
-	// ActiveInTx already holds a share lock on this trigger. A resume
-	// before this lock suppresses even pre-authorized, overdue occurrences.
-	var resumed sql.NullTime
-	if err := tx.QueryRowContext(ctx, `SELECT resumed_at FROM execution_triggers
-        WHERE tenant=$1 AND trigger_id=$2`, w.Tenant, w.TriggerID).Scan(&resumed); err != nil {
-		return err
-	}
 	for _, at := range w.due {
-		if (resumed.Valid && at.Before(resumed.Time)) || w.denied[at] {
+		if (resumed.Valid && at.Before(resumed.Time)) || w.decisions[at] == invokeDenied {
 			reason := "inactive"
 			if !resumed.Valid || !at.Before(resumed.Time) {
 				reason = "denied"
@@ -223,6 +264,9 @@ func (w *scheduleWork) record(ctx context.Context, tx *sql.Tx, batch *ScheduleBa
 			batch.Gaps++
 
 			continue
+		}
+		if w.decisions[at] != invokeAllowed {
+			return ErrNotReady
 		}
 		runs, err := w.accept(ctx, tx, at)
 		if err != nil {
