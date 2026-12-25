@@ -36,6 +36,9 @@ through the registry. Keep a failed or paused publication intact on restart.
 The dispatcher rechecks the deployment grant for the pinned revision, even
 on a warm worker. Its authorization callback must check current rights for
 both identities, the tenant, revision, task and worker on each placement.
+Translate a temporary authorization service outage to `execution.ErrNotReady`
+in the callback. This blocks the current dispatch and schedules a bounded
+retry. All other authorization errors deny the attempt without retrying.
 
 For optional [schedules](../../pkg/execution/schedules.md), construct
 `execution.NewScheduler(repos.ExecutionDB, scheduleAuthorizer)` before
@@ -106,8 +109,11 @@ Allow enough lease time for probing and cold loading (up to 38 seconds),
 authorization, execution or delivery, and persistence. Start reaps up to
 64 expired leases per tenant immediately and on each tick, even at capacity.
 It polls tenants in round-robin order and only claims available capacity.
-Each database poll has a three-second timeout. Poll and processing errors
-increment `r.Failures()` without exposing their contents.
+Each database poll has a three-second timeout. A failed recovery transaction
+halves that tenant's next batch down to a single lease. A successful full
+batch increases the limit by one, up to 64. Poll and processing errors
+increment `r.Failures()` without exposing their contents. Shutdown cancellation
+does not count as a failure.
 
 ## Outcomes and rollback
 

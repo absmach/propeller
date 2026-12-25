@@ -22,6 +22,7 @@ type Runner struct {
 	apply      func(context.Context, execution.Claim) error
 
 	tenants     []string
+	reapLimits  map[string]int
 	poll, lease time.Duration
 	concurrency int
 	started     atomic.Bool
@@ -169,15 +170,31 @@ func (r *Runner) claim(ctx context.Context, tenantID string, limit int) ([]execu
 
 // Reap independently of available processors, even under saturation.
 func (r *Runner) reap(ctx context.Context) {
+	if r.reapLimits == nil {
+		r.reapLimits = make(map[string]int, len(r.tenants))
+	}
 	for _, tenantID := range r.tenants {
 		if ctx.Err() != nil {
 			return
 		}
+		limit, ok := r.reapLimits[tenantID]
+		if !ok {
+			limit = execution.MaxBatch
+		}
 		query, cancel := context.WithTimeout(ctx, 3*time.Second)
-		_, err := r.store.ReapExpired(query, tenantID, execution.MaxBatch)
+		n, err := r.store.ReapExpired(query, tenantID, limit)
 		cancel()
-		if err != nil && ctx.Err() == nil {
+		if ctx.Err() != nil {
+			return
+		}
+		// The entire batch rolls back on failure. Reduce the next batch
+		// even for driver-specific timeout errors, then grow cautiously on
+		// full commits. One slow tenant must not shrink everyone else's batch.
+		if err != nil {
+			r.reapLimits[tenantID] = max(1, limit/2)
 			r.failures.Add(1)
+		} else if n == int64(limit) && limit < execution.MaxBatch {
+			r.reapLimits[tenantID] = limit + 1
 		}
 	}
 }

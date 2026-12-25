@@ -21,7 +21,7 @@ type queue struct {
 func (q *queue) StopClaims() { q.stopped = true }
 
 func (q *queue) ReapExpired(_ context.Context, tenantID string, limit int) (int64, error) {
-	if limit != execution.MaxBatch {
+	if limit < 1 || limit > execution.MaxBatch {
 		panic("unbounded reap")
 	}
 	q.reaped = append(q.reaped, tenantID)
@@ -97,6 +97,44 @@ func TestFairnessAndShutdown(t *testing.T) {
 		require.Len(t, q.reaped, 18)
 		require.Equal(t, []string{"a", "b", "c"}, q.reaped[:3])
 		require.Positive(t, r.Failures())
+	})
+}
+
+type slowRecovery struct {
+	execution.Store
+
+	remaining int
+	limits    map[string][]int
+}
+
+func (s *slowRecovery) ReapExpired(ctx context.Context, tenantID string, limit int) (int64, error) {
+	s.limits[tenantID] = append(s.limits[tenantID], limit)
+	if tenantID == "fast" {
+		return 0, nil
+	}
+	n := min(limit, s.remaining)
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-time.After(time.Duration(n) * 75 * time.Millisecond):
+		s.remaining -= n
+
+		return int64(n), nil
+	}
+}
+
+func TestReapAfterTimeout(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		q := &slowRecovery{remaining: 64, limits: make(map[string][]int)}
+		r := &Runner{store: q, tenants: []string{"slow", "fast"}}
+		for range 3 {
+			r.reap(t.Context())
+		}
+		require.Equal(t, []int{64, 32, 33}, q.limits["slow"])
+		require.Equal(t, []int{64, 64, 64}, q.limits["fast"])
+		require.Equal(t, uint64(1), r.Failures())
+		require.Zero(t, q.remaining)
 	})
 }
 

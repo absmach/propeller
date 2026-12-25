@@ -10,7 +10,8 @@ import (
 )
 
 // Authorize checks current authority for actor, execution principal, revision,
-// task and proposed placement. It must fail closed on lookup errors.
+// task and proposed placement. Return execution.ErrNotReady for a temporary
+// authority outage. Every other error is a denial. Neither permits dispatch.
 type Authorize func(ctx context.Context, run execution.Run, workerID string) error
 
 // Dispatcher handles only fenced computations. It cannot send an action.
@@ -57,14 +58,24 @@ func (d *Dispatcher) Dispatch(ctx context.Context, c execution.Claim) error {
 	if err != nil {
 		return d.beforeSend(ctx, c, err)
 	}
-	allowed := func(w Worker) bool { return d.authorize(ctx, work.Run, w.ID) == nil }
+	allowed := func(w Worker) error {
+		err := d.authorize(ctx, work.Run, w.ID)
+		switch {
+		case err == nil:
+			return nil
+		case errors.Is(err, execution.ErrNotReady):
+			return execution.ErrNotReady
+		default:
+			return execution.ErrUnapproved
+		}
+	}
 	w, _, err := d.fleet.place(ctx, dep, previous, allowed)
 	if err != nil {
 		return d.beforeSend(ctx, c, err)
 	}
 	// Revalidate after a potentially slow fetch or compilation.
-	if !allowed(w) {
-		return d.beforeSend(ctx, c, execution.ErrUnapproved)
+	if err := allowed(w); err != nil {
+		return d.beforeSend(ctx, c, err)
 	}
 	assignment := execution.Assignment{WorkerID: w.ID, TaskID: dep.TaskID, Digest: dep.Function.Digest}
 	if err := d.store.Assign(ctx, c.Token, assignment); err != nil {

@@ -234,6 +234,39 @@ func TestCancellationSurvivesRestart(t *testing.T) {
 	require.Nil(t, run.Action)
 }
 
+func TestTemporaryAuthorityOutage(t *testing.T) {
+	t.Parallel()
+	for _, failAt := range []int{1, 2} {
+		var calls atomic.Int32
+		d := manager(t, database(t), worker(t, "worker-a", func(r request, _ []byte) (reply, []byte) {
+			if r.Method == invoke {
+				calls.Add(1)
+			}
+
+			return reply{Request: r, Status: "ready"}, nil
+		}))
+		c := begin(t, d)
+		checks := 0
+		d.authorize = func(context.Context, execution.Run, string) error {
+			checks++
+			if checks == failAt {
+				return fmt.Errorf("private lookup: %w", execution.ErrNotReady)
+			}
+
+			return nil
+		}
+		err := d.Dispatch(t.Context(), c)
+		require.ErrorIs(t, err, execution.ErrNotReady)
+		require.NotContains(t, err.Error(), "private")
+		run, err := d.store.Get(t.Context(), c.RunID)
+		require.NoError(t, err)
+		require.Equal(t, execution.Retryable, run.State)
+		require.Equal(t, "unavailable", run.Reason)
+		require.Zero(t, calls.Load())
+		require.Nil(t, run.Action)
+	}
+}
+
 func TestDeniedAfterProbeAndInvalidResult(t *testing.T) {
 	t.Parallel()
 	for _, deny := range []bool{true, false} {
