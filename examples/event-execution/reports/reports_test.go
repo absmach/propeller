@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"database/sql"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"io"
 	"log/slog"
@@ -25,7 +26,8 @@ import (
 	"github.com/absmach/propeller/pkg/execution/authz"
 	"github.com/absmach/propeller/pkg/execution/delivery"
 	"github.com/google/uuid"
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/require"
 )
@@ -46,6 +48,14 @@ type sink struct {
 	lose    string
 	receipt bool
 	token   string
+}
+
+func (s *sink) endpoint(t *testing.T) delivery.Endpoint {
+	server := httptest.NewTLSServer(s)
+	t.Cleanup(server.Close)
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	return delivery.Endpoint{URL: server.URL, Token: s.token, Lookup: true, Roots: roots}
 }
 
 func (s *sink) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -138,11 +148,7 @@ func setup(t *testing.T) *fixture {
 	f.copies, err = f.broker.Consume("independent", "", true, false, false, false, nil)
 	require.NoError(t, err)
 	f.sink = &sink{posts: map[string][]delivery.Reference{}, token: uuid.NewString(), lose: f.key(occurrence)}
-	server := httptest.NewTLSServer(f.sink)
-	t.Cleanup(server.Close)
-	roots := x509.NewCertPool()
-	roots.AddCert(server.Certificate())
-	ep := delivery.Endpoint{URL: server.URL, Token: f.sink.token, Lookup: true, Roots: roots}
+	ep := f.sink.endpoint(t)
 	for _, trigger := range []string{"demand", "daily"} {
 		r, err := a.bind(f.db, trigger, ep)
 		require.NoError(t, err)
@@ -910,4 +916,96 @@ func TestProjectionPagination(t *testing.T) {
 		require.Equal(t, "Delivery confirmed", row["message"], run.EventID)
 	}
 	require.Equal(t, "Delivery unconfirmed, checking receipt", rows[step(h.runs[0].RunID, 2, "uncertain")]["message"])
+}
+
+// Exercise the actual promotion and delivery ledgers, with synthetic bytes,
+// a local status writer and the same TLS mailbox as the full scenario.
+func TestReportReadback(t *testing.T) {
+	dsn := os.Getenv("PROPELLER_EXECUTION_TEST_DSN")
+	if dsn == "" {
+		t.Skip("set PROPELLER_EXECUTION_TEST_DSN to an isolated PostgreSQL test database")
+	}
+	ctx := t.Context()
+	pg, err := pgx.ParseConfig(dsn)
+	require.NoError(t, err)
+	schema := "reports_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	pg.RuntimeParams["search_path"] = schema
+	db := stdlib.OpenDB(*pg)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	_, err = db.ExecContext(ctx, "CREATE SCHEMA "+schema)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		drop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := db.ExecContext(drop, "DROP SCHEMA "+schema+" CASCADE")
+		require.NoError(t, err)
+	})
+	require.NoError(t, execution.Migrate(ctx, db))
+
+	atom := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer atom.Close()
+	a := &application{Tenant: "warehouse", Definition: "energy", dir: t.TempDir(), URL: atom.URL,
+		IDs: map[string]string{"requester": "user", "runner": "service"}}
+	require.NoError(t, os.WriteFile(filepath.Join(a.dir, "writer.token"), []byte("fixture"), 0600))
+	e := actions.Effect{
+		Tenant: a.Tenant, ID: uuid.New(), Generation: 2, AttemptID: uuid.New(), EventID: "readback",
+		Source: execution.Source{Type: "atom", Binding: "requests"}, TriggerID: "demand", Revision: 1,
+		Actor: "user", Principal: "service", Action: execution.Action{ActionTemplate: "energy-v1", OutputID: "report"},
+		Fields: map[string]jsontext.Value{"start": []byte(strconv.Quote(first)), "end": []byte(strconv.Quote(second)), "definition": []byte(`"energy"`)},
+	}
+	e.Key = actions.BusinessKey(execution.Input{Tenant: e.Tenant, Source: e.Source, EventID: e.EventID}, e.TriggerID, e.OutputID)
+	box := &sink{posts: map[string][]delivery.Reference{}, token: uuid.NewString(), lose: e.Key}
+
+	var interrupt string
+	cfg := delivery.Config{Tenant: e.Tenant, TriggerID: e.TriggerID, Principal: e.Principal, Action: e.Action,
+		Fields: []string{"start", "end", "definition"}, Timeout: 5 * time.Second,
+		Authorize: func(_ context.Context, access delivery.Access) error {
+			// Inspect is reached only after a winner has been found.
+			if access.Operation == delivery.Inspect && access.Destination == interrupt {
+				interrupt = ""
+				return delivery.ErrUnavailable
+			}
+			return nil
+		}}
+	rendered := map[string]int{}
+	bucket := filepath.Join(a.dir, "private")
+	require.NoError(t, os.Mkdir(bucket, 0700))
+	artifact := func(name, media string) *delivery.Artifact {
+		cfg.Name = name
+		file, err := delivery.NewArtifact(db, cfg, bucket, media, 4096, func(_ context.Context, _ actions.Effect, w io.Writer) error {
+			rendered[name]++
+			_, err := io.WriteString(w, name)
+			return err
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, file.Close()) })
+		return file
+	}
+	r := report{application: a, csv: artifact("csv", "text/csv"), pdf: artifact("pdf", "application/pdf")}
+	cfg.Name = "mail"
+	r.mail, err = delivery.NewMail(db, cfg, box.endpoint(t), mailbox, r.pdf)
+	require.NoError(t, err)
+
+	for _, phase := range []string{"csv", "pdf"} {
+		interrupt = phase
+		require.Equal(t, execution.NotSent, r.Send(ctx, e), phase)
+		require.Empty(t, interrupt)
+		var reservations int
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT count(*) FROM execution_deliveries").Scan(&reservations))
+		require.Zero(t, reservations)
+		e.AttemptID = uuid.New()
+		e.Generation++
+	}
+	require.Equal(t, execution.Unknown, r.Send(ctx, e))
+	require.Equal(t, map[string]int{"csv": 1, "pdf": 1}, rendered)
+	require.Equal(t, execution.Unknown, r.Lookup(ctx, e))
+	box.mu.Lock()
+	box.receipt = true
+	box.mu.Unlock()
+	require.Equal(t, execution.Confirmed, r.Lookup(ctx, e))
+	box.mu.Lock()
+	defer box.mu.Unlock()
+	require.Len(t, box.posts[e.Key], 1)
 }

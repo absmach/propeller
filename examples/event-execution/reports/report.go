@@ -176,9 +176,12 @@ func (r *report) Send(ctx context.Context, e actions.Effect) execution.Delivery 
 		if r.before != nil && r.before(ctx, e, stage.phase) != nil {
 			return execution.NotSent
 		}
-		// Only the store knows whether this attempt will actually retry.
-		// Return its true outcome even if Atom's status writer is down.
 		if outcome := stage.adapter.Send(ctx, e); outcome != execution.Confirmed {
+			// Only this live, sequential path knows mail has not started.
+			// A retry rechecks the same private winner under the same key.
+			if outcome == execution.Unknown && (stage.phase == "csv" || stage.phase == "pdf") {
+				return execution.NotSent
+			}
 			return outcome
 		}
 		if stage.phase == "pdf" {
