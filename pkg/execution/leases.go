@@ -10,10 +10,20 @@ import (
 	"github.com/google/uuid"
 )
 
+// Match the temporary observations in atomsource.Service.observed. A failed
+// manual activation is independent of the last published revision. Only a
+// managed binding can hold that revision, and a definite refusal must still
+// reach admission so the run closes with its denial.
+const held = `(t.lifecycle = 'paused' OR (t.lifecycle = 'active' AND EXISTS (
+	SELECT FROM execution_atom_bindings b WHERE b.tenant = t.tenant AND b.trigger_id = t.trigger_id
+	AND (b.failure IN ('not_ready','unavailable','changed')
+		OR (b.failure = '' AND t.atom_until <= clock_timestamp()))
+)))`
+
 const claimSQL = `WITH ready AS (
-	SELECT tenant, run_id FROM execution_runs
-	WHERE tenant = $1 AND due_at <= statement_timestamp()
-	ORDER BY due_at, run_id LIMIT $2 FOR UPDATE SKIP LOCKED
+	SELECT r.tenant, r.run_id FROM execution_runs r JOIN execution_triggers t USING (tenant, trigger_id)
+	WHERE r.tenant = $1 AND r.due_at <= statement_timestamp() AND NOT ` + held + `
+	ORDER BY r.due_at, r.run_id LIMIT $2 FOR UPDATE OF r SKIP LOCKED
 ), leased AS (
 	UPDATE execution_runs r SET due_at = NULL,
 		lease_until = clock_timestamp() + $3 * interval '1 millisecond',
@@ -190,9 +200,56 @@ func (a current) expire(ctx context.Context, tx *sql.Tx) error {
 		return a.finish(ctx, tx, Uncertain, "delivery_unknown")
 	case a.WorkerID != "":
 		return a.finish(ctx, tx, Retryable, "reply_unknown")
-	default:
-		return a.finish(ctx, tx, Retryable, "lease_expired")
 	}
+	// Without an intent, a crash during a hold is safe to release. Never
+	// infer non-publication from the current trigger after an intent.
+	var hold bool
+	if err := tx.QueryRowContext(ctx, `SELECT `+held+` FROM execution_triggers t
+		WHERE tenant=$1 AND trigger_id=$2`, a.Tenant, a.key.TriggerID).Scan(&hold); err != nil {
+		return err
+	}
+	if hold {
+		return a.release(ctx, tx)
+	}
+
+	return a.finish(ctx, tx, Retryable, "lease_expired")
+}
+
+// Release closes an attempt stopped by ErrHeld before any application bytes
+// were sent. Supply the exact committed intent, or zero values before intent.
+// A lost reply or ambiguous publication must never use this path.
+func (s *PostgresStore) Release(ctx context.Context, tok Token, worker Assignment, reservedKey uuid.UUID) error {
+	return s.withLease(ctx, tok, func(tx *sql.Tx, a current) error {
+		if (a.WorkerID == "" && worker != (Assignment{})) || (a.WorkerID != "" && a.Assignment != worker) ||
+			(a.actionState == ActionSending && a.actionKey != reservedKey) ||
+			(a.actionState != ActionSending && reservedKey != uuid.Nil) {
+			return ErrConflict
+		}
+
+		return a.release(ctx, tx)
+	})
+}
+
+// Keep the generation and attempt history, but refund exactly this lease.
+// The result, action key and receipt stay open through arbitrarily many holds.
+func (a current) release(ctx context.Context, tx *sql.Tx) error {
+	if a.actionState == ActionSending {
+		if err := changed(tx.ExecContext(ctx, `UPDATE execution_actions SET state='pending'
+			WHERE tenant=$1 AND run_id=$2 AND action_key=$3 AND state='sending'`,
+			a.Tenant, a.ID, a.actionKey)); err != nil {
+			return err
+		}
+	}
+	if err := changed(tx.ExecContext(ctx, `UPDATE execution_attempts SET finished_at=clock_timestamp(), outcome='held'
+		WHERE tenant=$1 AND run_id=$2 AND generation=$3 AND finished_at IS NULL`,
+		a.Tenant, a.ID, a.Generation)); err != nil {
+		return err
+	}
+
+	return changed(tx.ExecContext(ctx, `UPDATE execution_runs SET lease_until=NULL, due_at=clock_timestamp(),
+		tries=tries-1, state=CASE WHEN result IS NULL THEN 'queued' ELSE 'applying' END
+		WHERE tenant=$1 AND run_id=$2 AND generation=$3 AND ($4 OR lease_until>clock_timestamp())`,
+		a.Tenant, a.ID, a.Generation, a.expired))
 }
 
 func (a current) finish(ctx context.Context, tx *sql.Tx, state RunState, reason string) error {

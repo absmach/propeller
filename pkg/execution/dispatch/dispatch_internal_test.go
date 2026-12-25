@@ -122,6 +122,62 @@ func TestSourceHoldDuringAssignment(t *testing.T) {
 	require.Zero(t, invoked.Load())
 }
 
+func TestPauseBeforePublication(t *testing.T) {
+	t.Parallel()
+	ctx, db := t.Context(), database(t)
+	var invoked atomic.Int32
+	d := manager(t, db, worker(t, "worker-a", func(r request, _ []byte) (reply, []byte) {
+		if r.Method == invoke {
+			invoked.Add(1)
+
+			return reply{Request: r, Status: "completed"}, []byte("false")
+		}
+
+		return reply{Request: r, Status: "ready"}, nil
+	}))
+	c := begin(t, d)
+	run, err := d.store.Get(ctx, c.RunID)
+	require.NoError(t, err)
+	key := execution.Key{Tenant: c.Tenant, TriggerID: run.TriggerID}
+	st, err := d.registry.Status(ctx, key)
+	require.NoError(t, err)
+	// First pause just before Assign. Then pause after TLS setup, when
+	// the worker is already recorded but nothing has been published.
+	for _, pauseAt := range []int{2, 3} {
+		checks := 0
+		d.authorize = func(ctx context.Context, run execution.Run, worker string) error {
+			checks++
+			if checks == pauseAt {
+				st, err = d.registry.SetLifecycle(ctx, key, st.Generation, execution.Paused)
+				require.NoError(t, err)
+			}
+
+			return permit(ctx, run, worker)
+		}
+		require.ErrorIs(t, d.Dispatch(ctx, c), execution.ErrHeld)
+		require.Zero(t, invoked.Load())
+		held, err := d.store.Get(ctx, c.RunID)
+		require.NoError(t, err)
+		require.Equal(t, execution.Queued, held.State)
+		require.NotNil(t, held.DueAt)
+		require.Nil(t, held.LeaseUntil)
+		a, err := d.current(ctx, c.RunID, c.Generation)
+		require.NoError(t, err)
+		require.Equal(t, "held", a.Outcome)
+		require.NotNil(t, a.FinishedAt)
+		require.Equal(t, pauseAt == 3, a.DispatchedAt != nil)
+		st, err = d.registry.SetLifecycle(ctx, key, st.Generation, execution.Active)
+		require.NoError(t, err)
+		next := claim(t, d, c.RunID)
+		require.Greater(t, next.Generation, c.Generation)
+		require.ErrorIs(t, d.Dispatch(ctx, c), execution.ErrConflict)
+		c = next
+	}
+	d.authorize = permit
+	require.NoError(t, d.Dispatch(ctx, c))
+	require.Equal(t, int32(1), invoked.Load())
+}
+
 func begin(t *testing.T, d *Dispatcher) execution.Claim {
 	t.Helper()
 	ctx := t.Context()

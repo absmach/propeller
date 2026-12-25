@@ -8,6 +8,7 @@ import (
 
 	"github.com/absmach/propeller/pkg/execution"
 	"github.com/absmach/propeller/pkg/execution/authz"
+	"github.com/google/uuid"
 )
 
 func (e *Executor) fail(ctx context.Context, c execution.Claim, err error) error {
@@ -60,6 +61,9 @@ func (e *Executor) Apply(ctx context.Context, c execution.Claim) error {
 	// The store serializes this exact token and action key with cancellation,
 	// expiry and pause. A failed or ambiguous reservation never permits a send.
 	if err := e.store.BeginAction(ctx, c.Token, w.Action.Key); err != nil {
+		if errors.Is(err, execution.ErrHeld) {
+			return errors.Join(err, e.store.Release(ctx, c.Token, execution.Assignment{}, uuid.Nil))
+		}
 		if errors.Is(err, execution.ErrInactive) {
 			return e.fail(ctx, c, err)
 		}
@@ -67,6 +71,9 @@ func (e *Executor) Apply(ctx context.Context, c execution.Claim) error {
 		return err
 	}
 	outcome, cause := e.deliver(bg, c, p, body, duplicate)
+	if outcome == execution.NotSent && errors.Is(cause, execution.ErrHeld) {
+		return errors.Join(cause, e.store.Release(ctx, c.Token, execution.Assignment{}, w.Action.Key))
+	}
 	if err := e.store.FinishAction(ctx, c.Token, w.Action.Key, outcome); err != nil {
 		// ReapExpired will fence a lost completion as uncertain.
 		return errors.Join(cause, err)
@@ -120,6 +127,9 @@ func (e *Executor) deliver(ctx context.Context, c execution.Claim, p *plan, body
 	// A source hold or expired lease can make a trigger ineligible while
 	// its operator lifecycle is still active. Check after the remote grants.
 	active, err := e.registry.Active(ctx, p.Key)
+	if errors.Is(err, execution.ErrHeld) {
+		return execution.NotSent, err
+	}
 	if errors.Is(err, execution.ErrInactive) || errors.Is(err, execution.ErrNotFound) {
 		return execution.Refused, execution.ErrInactive
 	}

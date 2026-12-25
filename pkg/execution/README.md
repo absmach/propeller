@@ -173,6 +173,24 @@ increment the run generation, insert a fresh UUID attempt and return a
 claim context and call `StopClaims` to drain claims and reject new ones.
 Already leased attempts may still finish.
 
+Claims skip operator pauses before applying the batch limit. For active
+Atom-managed triggers they also skip temporary source failures (`not_ready`,
+`unavailable`, `changed`) and expired observations with an empty failure.
+Queued computations, pending actions and due retries keep their pins, keys
+and due times while held. On resume or refresh, the next claim repeats
+the ordinary authorization and admission checks. Retirement and explicit
+source refusals still prevent execution and can close work as denied.
+
+If a hold wins after a claim, `ErrHeld` also matches `ErrInactive`.
+Before any invocation bytes or effect have been submitted, dispatch and
+actions call `Release` with the exact token and committed assignment or
+reserved action key, using zero values before intent. This closes the
+attempt as `held`, refunds that lease against the stage limit and makes
+the run due again. Its next attempt gets a fresh generation and ID.
+An expired lease without an intent can be released during a hold too.
+After a possible send, preserve the normal recovery rules below. Use
+`Cancel` to stop pending work permanently.
+
 | Durable state | What happens next |
 | --- | --- |
 | `queued` | Claim a computation. |
@@ -214,7 +232,8 @@ Already leased attempts may still finish.
   Use `Fail` with an empty assignment before dispatch or the exact assigned
   worker after dispatch. `Unavailable` retries. `Denied`, `InvalidResult` and
   `Rejected` fail immediately. Each stage permits five leases including the
-  first. Delays use equal jitter in [1,2), [2,4), [4,8) and [8,16) seconds.
+  first, excluding released holds. Delays use equal jitter in [1,2), [2,4),
+  [4,8) and [8,16) seconds.
   The fifth failure stops automatic retry. Applying has its own budget.
 
 ## Operations and replay window

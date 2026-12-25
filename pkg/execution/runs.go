@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json/jsontext"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -22,6 +23,8 @@ const (
 var (
 	ErrReceiptConflict = errors.New("event identity reused with different content or origin")
 	ErrStopped         = errors.New("execution claims stopped")
+	// ErrHeld is a temporary admission fence. No invocation or effect may start.
+	ErrHeld = fmt.Errorf("%w: temporarily held", ErrInactive)
 )
 
 type RunState string
@@ -190,6 +193,7 @@ type WorkQueue interface {
 	StopClaims()
 	ReapExpired(ctx context.Context, tenant string, limit int) (int64, error)
 	Work(ctx context.Context, tok Token) (Work, error)
+	Release(ctx context.Context, tok Token, worker Assignment, reservedKey uuid.UUID) error
 	Fail(ctx context.Context, tok Token, worker Assignment, why Failure) error
 }
 

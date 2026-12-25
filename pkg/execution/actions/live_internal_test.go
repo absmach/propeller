@@ -118,10 +118,16 @@ func (f *fixture) refusals(t *testing.T, s *setup) {
 	require.NoError(t, err)
 	st, err = s.registry.SetLifecycle(ctx, s.Key, st.Generation, execution.Paused)
 	require.NoError(t, err)
-	require.ErrorIs(t, e.Apply(ctx, c), execution.ErrInactive)
-	s.check(t, c, execution.Failed, execution.ActionFailed)
+	require.ErrorIs(t, e.Apply(ctx, c), execution.ErrHeld)
+	held := s.check(t, c, execution.Applying, execution.ActionPending)
+	require.NotNil(t, held.DueAt)
+	require.Nil(t, held.LeaseUntil)
 	_, err = s.registry.SetLifecycle(ctx, s.Key, st.Generation, execution.Active)
 	require.NoError(t, err)
+	resumed := s.claim(t, execution.Apply)
+	require.Equal(t, c.RunID, resumed.RunID)
+	require.Equal(t, held.Action, s.check(t, resumed, execution.Applying, execution.ActionPending).Action)
+	require.NoError(t, s.store.Cancel(ctx, resumed.RunID, resumed.Generation))
 	c = s.pending(t, "unapproved")
 	s.Actions = nil
 	require.ErrorIs(t, e.Apply(ctx, c), execution.ErrUnapproved)
@@ -370,6 +376,24 @@ func (f *fixture) registered(t *testing.T) {
 	r := s.registration(d)
 	c := s.pending(t, "delivery")
 	e := s.load(t, r)
+	// Pause after the send intent commits. Only a new attempt after
+	// resume may call the adapter.
+	e.registry = pauseBeforeSend{s.registry}
+	require.ErrorIs(t, e.Apply(ctx, c), execution.ErrHeld)
+	require.Empty(t, d.sent)
+	require.Empty(t, d.reads)
+	held := s.check(t, c, execution.Applying, execution.ActionPending)
+	require.NotNil(t, held.DueAt)
+	require.Nil(t, held.LeaseUntil)
+	st, err := s.registry.Status(ctx, s.Key)
+	require.NoError(t, err)
+	_, err = s.registry.SetLifecycle(ctx, s.Key, st.Generation, execution.Active)
+	require.NoError(t, err)
+	require.ErrorIs(t, e.Apply(ctx, c), execution.ErrConflict)
+	c = s.claim(t, execution.Apply)
+	require.Equal(t, held.RunID, c.RunID)
+	require.Equal(t, held.Action, s.check(t, c, execution.Applying, execution.ActionPending).Action)
+	e = s.load(t, r)
 	require.ErrorIs(t, e.Apply(ctx, c), ErrUnknown)
 	s.check(t, c, execution.Uncertain, execution.ActionUncertain)
 	require.Len(t, d.sent, 1)
@@ -377,12 +401,28 @@ func (f *fixture) registered(t *testing.T) {
 	require.Equal(t, c.Token, d.sent[0].Token)
 	require.Equal(t, BusinessKey(s.input("delivery"), s.TriggerID, s.Actions[0].OutputID), d.sent[0].Key)
 	d.outcome = execution.Confirmed
-	_, err := s.load(t, r).Scan(ctx, s.Tenant, nil, 2)
+	_, err = s.load(t, r).Scan(ctx, s.Tenant, nil, 2)
 	require.NoError(t, err)
 	require.Len(t, d.sent, 1)
 	require.Equal(t, []Effect{d.sent[0], d.sent[0]}, d.reads)
 	s.check(t, c, execution.Succeeded, execution.ActionConfirmed)
 	t.Log("PASS registered destination, approved scalar payload, same attempt and key for read-only recovery")
+}
+
+type pauseBeforeSend struct {
+	execution.Registry
+}
+
+func (r pauseBeforeSend) Active(ctx context.Context, key execution.Key) (execution.Snapshot, error) {
+	st, err := r.Status(ctx, key)
+	if err != nil {
+		return execution.Snapshot{}, err
+	}
+	if _, err := r.SetLifecycle(ctx, key, st.Generation, execution.Paused); err != nil {
+		return execution.Snapshot{}, err
+	}
+
+	return r.Registry.Active(ctx, key)
 }
 
 type cancelAtReservation struct {

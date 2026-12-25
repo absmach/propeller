@@ -278,6 +278,49 @@ func TestSchedulePendingActionFence(t *testing.T) {
 	require.Equal(t, execution.ActionCanceled, get(t, runs, action.RunID).Action.State)
 }
 
+func TestSchedulePauseAcrossRestart(t *testing.T) {
+	t.Parallel()
+	ctx, at := t.Context(), eight()
+	db, reg, s, cfg := scheduleFixture(t)
+	m := scheduler(t, db, cfg)
+	saveSchedule(t, m, cfg, at.Add(-time.Minute))
+	runs := store(t, db)
+	batch := tick(t, m, cfg, at)
+	require.Len(t, batch.Accepted, 1)
+	first := batch.Accepted[0]
+	tok := claim(t, runs, first, execution.Compute)
+	require.NoError(t, runs.Assign(ctx, tok, assignment(s)))
+	require.NoError(t, runs.Complete(ctx, tok, assignment(s), []byte("true")))
+	batch = tick(t, m, cfg, at.AddDate(0, 0, 1))
+	require.Len(t, batch.Accepted, 1)
+	second := batch.Accepted[0]
+	action, queued := get(t, runs, first), get(t, runs, second)
+	require.Equal(t, execution.Applying, action.State)
+	require.Equal(t, execution.ActionPending, action.Action.State)
+	require.Equal(t, execution.Queued, queued.State)
+	st, err := reg.Status(ctx, cfg.Key)
+	require.NoError(t, err)
+	st, err = reg.SetLifecycle(ctx, cfg.Key, st.Generation, execution.Paused)
+	require.NoError(t, err)
+	runs.StopClaims()
+	restarted := store(t, db)
+	for range execution.MaxAttempts + 1 {
+		claims, err := restarted.Claim(ctx, cfg.Tenant, 2, time.Minute)
+		require.NoError(t, err)
+		require.Empty(t, claims)
+	}
+	require.Equal(t, action, get(t, restarted, first))
+	require.Equal(t, queued, get(t, restarted, second))
+	_, err = reg.SetLifecycle(ctx, cfg.Key, st.Generation, execution.Active)
+	require.NoError(t, err)
+	send := claim(t, restarted, first, execution.Apply)
+	require.NoError(t, restarted.BeginAction(ctx, send, action.Action.Key))
+	require.NoError(t, restarted.FinishAction(ctx, send, action.Action.Key, execution.Confirmed))
+	compute := claim(t, restarted, second, execution.Compute)
+	require.NoError(t, restarted.Assign(ctx, compute, assignment(s)))
+	require.NoError(t, restarted.Complete(ctx, compute, assignment(s), []byte("false")))
+}
+
 func TestScheduleResumeAfterOfflinePause(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

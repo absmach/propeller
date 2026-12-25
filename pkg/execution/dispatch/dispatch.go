@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/absmach/propeller/pkg/execution"
+	"github.com/google/uuid"
 )
 
 // Authorize checks current authority for actor, execution principal, revision,
@@ -79,6 +80,9 @@ func (d *Dispatcher) Dispatch(ctx context.Context, c execution.Claim) error {
 	}
 	assignment := execution.Assignment{WorkerID: w.ID, TaskID: dep.TaskID, Digest: dep.Function.Digest}
 	if err := d.store.Assign(ctx, c.Token, assignment); err != nil {
+		if errors.Is(err, execution.ErrHeld) {
+			return errors.Join(err, d.store.Release(ctx, c.Token, execution.Assignment{}, uuid.Nil))
+		}
 		if errors.Is(err, execution.ErrInactive) {
 			return d.beforeSend(ctx, c, err)
 		}
@@ -110,6 +114,9 @@ func (d *Dispatcher) Dispatch(ctx context.Context, c execution.Claim) error {
 	}
 	resp, result, err := d.fleet.exchange(call, w, w.request(invoke, dep, &correlation), args)
 	if refused != nil {
+		if errors.Is(refused, execution.ErrHeld) {
+			return errors.Join(refused, d.store.Release(ctx, c.Token, assignment, uuid.Nil))
+		}
 		why := execution.Denied
 		if errors.Is(refused, execution.ErrNotReady) {
 			why = execution.Unavailable
