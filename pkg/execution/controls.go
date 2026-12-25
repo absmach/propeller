@@ -60,6 +60,12 @@ func (s *PostgresStore) Retry(ctx context.Context, id RunID, generation int64) e
 		}
 		if source == "stream" {
 			if err := CheckStreamCapacity(ctx, tx, id.Tenant, receipt); err != nil {
+				if errors.Is(err, ErrStreamCapacity) {
+					// A busy ordering key or full backlog conflicts with
+					// this retry. Preserve the specific cause for callers.
+					return errors.Join(ErrConflict, err)
+				}
+
 				return err
 			}
 		}

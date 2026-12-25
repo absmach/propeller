@@ -191,6 +191,11 @@ func (m *Manager) selectMatches(e *event, fields map[string]jsontext.Value, now 
 			continue
 		}
 		args, ok, err := item.Resolve(e.input.Tenant, e.input.Source, fields)
+		// Both a match and a validation failure influence the durable
+		// decision. If either rule expires behind a lock, select again.
+		if (ok || err != nil) && item.until.Valid && (e.until.IsZero() || item.until.Time.Before(e.until)) {
+			e.until = item.until.Time
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -203,9 +208,6 @@ func (m *Manager) selectMatches(e *event, fields map[string]jsontext.Value, now 
 			return nil, ErrFanOut
 		}
 		selected = append(selected, item.Trigger)
-		if item.until.Valid && (e.until.IsZero() || item.until.Time.Before(e.until)) {
-			e.until = item.until.Time
-		}
 	}
 
 	return selected, nil

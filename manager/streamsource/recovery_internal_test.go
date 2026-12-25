@@ -66,7 +66,9 @@ func TestRetryRespectsStreamPolicy(t *testing.T) {
 			old := claims[0]
 			require.NoError(t, store.Fail(ctx, old.Token, execution.Assignment{}, execution.Rejected))
 			require.NoError(t, m.process(ctx, delivery(c, 1)))
-			require.ErrorIs(t, store.Retry(ctx, old.RunID, old.Generation), execution.ErrStreamCapacity)
+			err = store.Retry(ctx, old.RunID, old.Generation)
+			require.ErrorIs(t, err, execution.ErrStreamCapacity)
+			require.ErrorIs(t, err, execution.ErrConflict)
 			require.EqualValues(t, 1, query(t, db, "SELECT sum(open_runs) FROM execution_receipts"))
 			claims, err = store.Claim(ctx, c.Tenant, 2, time.Minute)
 			require.NoError(t, err)
@@ -197,6 +199,32 @@ func TestLeaseExpiryFence(t *testing.T) {
 	require.Zero(t, query(t, db, "SELECT count(*) FROM execution_receipts"))
 	require.NoError(t, m.process(ctx, delivery(c, 0)))
 	require.Zero(t, query(t, db, "SELECT count(*) FROM execution_runs"))
+}
+
+func TestRejectingLeaseExpiresBeforeCommit(t *testing.T) {
+	t.Parallel()
+	ctx, db, c := t.Context(), database(t), config()
+	_, err := db.ExecContext(ctx, "ALTER TABLE execution_triggers ADD COLUMN IF NOT EXISTS atom_until TIMESTAMPTZ")
+	require.NoError(t, err)
+	strict := fixture(t, c)
+	strict.Trigger.TriggerID = "extra"
+	strict.Trigger.Inputs["limit"] = execution.Mapping{From: "event.limit"}
+	publish(t, db, strict, 0)
+	publish(t, db, fixture(t, c), 0)
+	m := reader(t, c, db, &gate{})
+	_, err = db.ExecContext(ctx, "UPDATE execution_triggers SET atom_until=clock_timestamp()+interval '500 milliseconds' WHERE trigger_id='extra'")
+	require.NoError(t, err)
+	var pending event
+	require.NoError(t, m.prepare(ctx, &pending, delivery(c, 0)))
+	require.Equal(t, "payload", pending.reason)
+	_, err = db.ExecContext(ctx, "SELECT pg_sleep(0.51)")
+	require.NoError(t, err)
+	_, _, err = m.commit(ctx, &pending)
+	require.ErrorIs(t, err, errChanged)
+	require.Zero(t, query(t, db, "SELECT count(*) FROM execution_stream_rejections"))
+	require.NoError(t, m.process(ctx, delivery(c, 0)))
+	require.Equal(t, []Match{{TriggerID: "reading", Revision: 7}}, (<-m.Decisions()).Matches)
+	require.EqualValues(t, 1, query(t, db, "SELECT count(*) FROM execution_runs"))
 }
 
 func TestConcurrentAdmissionAndRejectionIdentity(t *testing.T) {

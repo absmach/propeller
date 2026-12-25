@@ -81,7 +81,7 @@ func publish(t *testing.T, db *sql.DB, s execution.Snapshot, generation int64) (
 	t.Helper()
 	grant := catalog{execution.Approval{
 		Key: s.Trigger.Key, Source: s.Trigger.Source, TaskID: s.TaskID, RunAs: s.Trigger.RunAs, Function: s.Function,
-		Fields: map[string]execution.ValueType{"event.unit": execution.String, "event.temperature": execution.F64},
+		Fields: map[string]execution.ValueType{"event.unit": execution.String, "event.temperature": execution.F64, "event.limit": execution.F64},
 	}}
 	r, err := execution.NewPostgresRegistry(db, grant, grant)
 	require.NoError(t, err)
