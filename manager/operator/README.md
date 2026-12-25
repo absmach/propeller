@@ -164,7 +164,7 @@ has no population. Live observations include a separate `_known` gauge.
 | timeouts | Retained attempts closed on lease expiry or an authenticated worker deadline or host timeout. Worker timeouts are retryable and appear as `worker_timeout`. Older `unavailable` outcomes cannot distinguish deadlines. |
 | duplicates_suppressed_total | Replays suppressed by the reporting live source since startup. Check reconnects and acknowledgement failures. |
 | denied_actions, uncertain_deliveries | Retained denied apply attempts and currently uncertain actions. Review grants or reconcile with the destination. |
-| overdue_schedules | Active unblocked schedules past their intended instant, including retry backoff and temporary Atom source holds. |
+| overdue_schedules | Unblocked schedules for the active revision past their intended instant, including retry backoff and temporary Atom source holds. Disabled and superseded bindings advance as gaps. |
 | source_held_overdue_schedules | Subset of overdue schedules waiting for an Atom source lease. Check source connectivity and permissions. Held runs stay out of the dispatch backlog. |
 | blocked_schedules | Quarantined schedules requiring intervention. |
 

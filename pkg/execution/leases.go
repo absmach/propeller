@@ -7,18 +7,11 @@ import (
 	"math/rand/v2"
 	"time"
 
+	"github.com/absmach/propeller/internal/executionquery"
 	"github.com/google/uuid"
 )
 
-// Match the temporary observations in atomsource.Service.observed. A failed
-// manual activation is independent of the last published revision. Only a
-// managed binding can hold that revision, and a definite refusal must still
-// reach admission so the run closes with its denial.
-const held = `(t.lifecycle = 'paused' OR (t.lifecycle = 'active' AND EXISTS (
-	SELECT FROM execution_atom_bindings b WHERE b.tenant = t.tenant AND b.trigger_id = t.trigger_id
-	AND (b.failure IN ('not_ready','unavailable','changed')
-		OR (b.failure = '' AND t.atom_until <= clock_timestamp()))
-)))`
+const held = executionquery.Held
 
 const claimSQL = `WITH ready AS (
 	SELECT r.tenant, r.run_id FROM execution_runs r JOIN execution_triggers t USING (tenant, trigger_id)

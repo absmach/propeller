@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"time"
 
+	"github.com/absmach/propeller/internal/executionquery"
 	"github.com/absmach/propeller/pkg/execution/authz"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -19,17 +20,25 @@ type Observations struct {
 
 // A source hold stops dispatch but preserves an active schedule's deadline.
 // Keep those occurrences visible even while the scheduler backs off.
-const queueMetrics = `WITH active AS (
- SELECT tenant,trigger_id,
- COALESCE((to_jsonb(t)->>'atom_until')::timestamptz,'infinity') <= statement_timestamp() AS held
+func queueMetrics(managed bool) string {
+	// Registry-only schemas do not have Atom leases or bindings.
+	ready, held := "TRUE", "FALSE"
+	if managed {
+		ready = "(t.atom_until IS NULL OR t.atom_until > statement_timestamp())"
+		held = executionquery.Held
+	}
+
+	return `WITH active AS (
+ SELECT tenant,trigger_id,active_revision, ` + ready + ` AS ready, ` + held + ` AS held
  FROM execution_triggers t
  WHERE tenant=$1 AND lifecycle='active'
 ), due AS (
  SELECT r.receipt_id,r.tenant FROM execution_runs r JOIN active USING(tenant,trigger_id)
- WHERE r.tenant=$1 AND NOT active.held AND r.due_at<=statement_timestamp()
+ WHERE r.tenant=$1 AND active.ready AND NOT active.held AND r.due_at<=statement_timestamp()
 ), overdue AS (
  SELECT active.held FROM execution_schedules s JOIN active USING(tenant,trigger_id)
  WHERE s.tenant=$1 AND s.next_due<statement_timestamp() AND s.blocked_at IS NULL
+ AND s.revision=active.active_revision AND (active.ready OR active.held)
 )
 SELECT count(*),
  extract(epoch FROM statement_timestamp()-min(i.event_time)),
@@ -40,6 +49,7 @@ SELECT count(*),
  (SELECT count(*) FROM overdue WHERE held),
  (SELECT count(*) FROM execution_schedules WHERE tenant=$1 AND blocked_at IS NOT NULL)
  FROM due JOIN execution_receipts i USING(tenant,receipt_id)`
+}
 
 const attemptMetrics = `SELECT
  count(*) FILTER (WHERE outcome='worker_timeout' OR
@@ -78,7 +88,11 @@ func (s *service) Metrics(ctx context.Context) (prometheus.Gatherer, error) {
 	defer cancel()
 	var m measurements
 	db := s.cfg.DB
-	if err := db.QueryRowContext(ctx, queueMetrics, tenant).Scan(
+	var managed bool
+	if err := db.QueryRowContext(ctx, hasBindings).Scan(&managed); err != nil {
+		return nil, err
+	}
+	if err := db.QueryRowContext(ctx, queueMetrics(managed), tenant).Scan(
 		&m.backlog, &m.oldest, &m.retention, &m.latency, &m.uncertain, &m.overdue, &m.heldOverdue, &m.blocked,
 	); err != nil {
 		return nil, err
@@ -87,10 +101,6 @@ func (s *service) Metrics(ctx context.Context) (prometheus.Gatherer, error) {
 		return nil, err
 	}
 	if err := db.QueryRowContext(ctx, activationMetrics, tenant).Scan(&m.lag); err != nil {
-		return nil, err
-	}
-	var managed bool
-	if err := db.QueryRowContext(ctx, hasBindings).Scan(&managed); err != nil {
 		return nil, err
 	}
 	if managed {
