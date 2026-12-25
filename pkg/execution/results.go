@@ -133,7 +133,11 @@ func (s *PostgresStore) Fail(ctx context.Context, tok Token, worker Assignment, 
 			return ErrConflict
 		}
 		switch why {
-		case Unavailable:
+		case Unavailable, WorkerTimeout:
+			if why == WorkerTimeout && (a.stage != Compute || a.WorkerID == "") {
+				return ErrInvalid
+			}
+
 			return a.finish(ctx, tx, Retryable, string(why))
 		case Denied, InvalidResult, Rejected:
 			return a.finish(ctx, tx, Failed, string(why))

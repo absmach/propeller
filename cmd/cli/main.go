@@ -43,7 +43,7 @@ func main() {
 	flCmd := cli.NewFLCmd()
 	healthCmd := cli.NewHealthCmd()
 
-	rootCmd.AddCommand(tasksCmd, provisionCmd, propletsCmd, jobsCmd, workflowsCmd, flCmd, healthCmd)
+	rootCmd.AddCommand(tasksCmd, provisionCmd, propletsCmd, jobsCmd, workflowsCmd, flCmd, healthCmd, cli.NewExecutionCmd())
 
 	rootCmd.PersistentFlags().StringVarP(
 		&managerURL,
