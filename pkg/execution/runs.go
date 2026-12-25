@@ -194,6 +194,7 @@ type WorkQueue interface {
 
 type InvocationStore interface {
 	Assign(ctx context.Context, tok Token, worker Assignment) error
+	CheckAssignment(ctx context.Context, tok Token, workerID string) error
 	Complete(ctx context.Context, tok Token, worker Assignment, result jsontext.Value) error
 }
 

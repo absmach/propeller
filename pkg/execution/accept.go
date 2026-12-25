@@ -105,8 +105,15 @@ func accept(ctx context.Context, tx *sql.Tx, in Input, candidates []string) (Rec
 		run := RunID{Tenant: in.Tenant}
 		err = tx.QueryRowContext(ctx, `INSERT INTO execution_runs
 			(tenant, receipt_id, trigger_id, revision, principal, arguments)
-			VALUES ($1,$2,$3,$4,$5,$6) RETURNING run_id`,
+			SELECT $1,$2,$3,$4,$5,$6 FROM execution_triggers
+			WHERE tenant=$1 AND trigger_id=$3 AND active_revision=$4 AND `+eligible+`
+			RETURNING run_id`,
 			in.Tenant, r.ID, id, snapshot.Trigger.Revision, snapshot.Trigger.RunAs, data).Scan(&run.ID)
+		// A lease can expire while loading a version, even with the
+		// binding locked. Report the actual selection to the caller.
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
 		if err != nil {
 			return Receipt{}, err
 		}
@@ -181,7 +188,7 @@ func selectActive(ctx context.Context, tx *sql.Tx, tenant string, ids []string) 
 		return nil, err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT trigger_id, active_revision FROM execution_triggers
-		WHERE tenant = $1 AND trigger_id = ANY($2::text[]) AND lifecycle = 'active'
+		WHERE tenant = $1 AND trigger_id = ANY($2::text[]) AND `+eligible+`
 		ORDER BY trigger_id COLLATE "C"`, tenant, ids)
 	if err != nil {
 		return nil, err
