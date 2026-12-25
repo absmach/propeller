@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/absmach/propeller/pkg/execution"
+	"github.com/absmach/propeller/pkg/execution/authz"
 	"github.com/absmach/propeller/pkg/execution/dispatch"
 )
 
@@ -113,6 +114,20 @@ type deployment struct {
 	fleet       *dispatch.Fleet
 	poll, lease time.Duration
 	concurrency int
+}
+
+func (d *deployment) readiness(authority *authz.Authority) (execution.Readiness, error) {
+	grants := make(map[dispatch.Placement][]string, len(d.catalog))
+	for k := range d.catalog {
+		a := d.catalog[k]
+		workers, err := authority.ApprovedWorkers(a)
+		if err != nil {
+			return nil, err
+		}
+		grants[dispatch.Placement{Key: a.Key, TaskID: a.TaskID, Pool: a.Function.Pool}] = workers
+	}
+
+	return d.fleet.ForPlacements(grants)
 }
 
 func load(path string) (*deployment, error) {

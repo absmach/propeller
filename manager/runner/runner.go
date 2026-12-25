@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/absmach/propeller/pkg/execution"
+	"github.com/absmach/propeller/pkg/execution/authz"
 	"github.com/absmach/propeller/pkg/execution/dispatch"
 )
 
@@ -35,6 +36,20 @@ type Runner struct {
 // callbacks are required. The action processor owns all current permission
 // checks, send intent and outcome recording. Both must honor cancellation.
 func New(db *sql.DB, store execution.Store, deploymentPath string, authorize dispatch.Authorize, apply func(context.Context, execution.Claim) error) (*Runner, error) {
+	return newRunner(db, store, deploymentPath, authorize, apply, nil)
+}
+
+// NewWithAuthority uses the same policy for activation probes and current
+// dispatch decisions. A mismatched deployment fails before any publication.
+func NewWithAuthority(db *sql.DB, store execution.Store, deploymentPath string, authority *authz.Authority, apply func(context.Context, execution.Claim) error) (*Runner, error) {
+	if authority == nil {
+		return nil, execution.ErrInvalid
+	}
+
+	return newRunner(db, store, deploymentPath, authority.AuthorizeBackgroundDispatch, apply, authority)
+}
+
+func newRunner(db *sql.DB, store execution.Store, deploymentPath string, authorize dispatch.Authorize, apply func(context.Context, execution.Claim) error, authority *authz.Authority) (*Runner, error) {
 	if db == nil || store == nil || authorize == nil || apply == nil {
 		return nil, execution.ErrInvalid
 	}
@@ -42,7 +57,14 @@ func New(db *sql.DB, store execution.Store, deploymentPath string, authorize dis
 	if err != nil {
 		return nil, err
 	}
-	reg, err := execution.NewPostgresRegistry(db, d.catalog, d.fleet)
+	var readiness execution.Readiness = d.fleet
+	if authority != nil {
+		readiness, err = d.readiness(authority)
+		if err != nil {
+			return nil, err
+		}
+	}
+	reg, err := execution.NewPostgresRegistry(db, d.catalog, readiness)
 	if err != nil {
 		return nil, err
 	}

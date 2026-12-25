@@ -96,7 +96,7 @@ func Load(ctx context.Context, path string, db *sql.DB, store execution.Store, a
 		return nil, ErrConfig
 	}
 	e := &Engine{db: db, store: store, logger: logger, authority: authority, schedules: c.Schedules}
-	e.runner, err = runner.New(db, store, c.Deployment, authority.AuthorizeBackgroundDispatch, func(ctx context.Context, claim execution.Claim) error {
+	e.runner, err = runner.NewWithAuthority(db, store, c.Deployment, authority, func(ctx context.Context, claim execution.Claim) error {
 		return e.executor.Apply(ctx, claim)
 	})
 	if err != nil {
