@@ -42,6 +42,10 @@ func fingerprint(s string) string {
 	return hex.EncodeToString(sum[:12])
 }
 
+// AuditLogger records operator outcomes at the same level as authorization
+// decisions, independently of the Manager's operational log threshold.
+func (a *Authority) AuditLogger() *slog.Logger { return a.log }
+
 func (a *Authority) audit(ctx context.Context, k key, id Identity, principal string, err error) {
 	if a == nil || a.log == nil {
 		return

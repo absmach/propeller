@@ -17,6 +17,8 @@ import (
 // transaction must restart at the source, with fresh reads and grants.
 const admissionTimeout = 2 * time.Second
 
+const changed = "changed"
+
 var errExpiredObservation = errors.New("atom observation expired")
 
 // State contains no record data. Status is a storage lookup, not an
@@ -181,7 +183,7 @@ func (s *Service) observe(ctx context.Context, m mapping, id, target string) (o 
 	case err != nil:
 		o.failure = reason(err)
 	case !reflect.DeepEqual(row, latest):
-		o.failure = "changed"
+		o.failure = changed
 	default:
 		// Read access only establishes the current record. The editor's own
 		// grants may have changed while the worker was being verified.
@@ -226,7 +228,7 @@ func (s *Service) refresh(ctx context.Context, m mapping, target string) error {
 			o.failure = "stale"
 		}
 		err = s.commitObservation(ctx, m, generation, observedAt, o)
-		if errors.Is(err, execution.ErrConflict) || errors.Is(err, errExpiredObservation) || (err == nil && o.failure == "changed") {
+		if errors.Is(err, execution.ErrConflict) || errors.Is(err, errExpiredObservation) || (err == nil && o.failure == changed) {
 			continue
 		}
 

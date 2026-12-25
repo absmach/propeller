@@ -5,6 +5,9 @@ import (
 	"errors"
 )
 
+// ErrApprovalUnavailable identifies a transient publication check failure.
+var ErrApprovalUnavailable = errors.New("publication approval unavailable")
+
 type publicationCheckKey struct{}
 
 // WithPublicationCheck binds the requesting operator's authorization to this
@@ -98,6 +101,8 @@ func failureCode(err error) string {
 		return "artifact_mismatch"
 	case errors.Is(err, ErrNotReady):
 		return "not_ready"
+	case errors.Is(err, ErrApprovalUnavailable):
+		return "unavailable"
 	case errors.Is(err, ErrUnapproved):
 		return "unapproved"
 	default:

@@ -8,7 +8,9 @@ import (
 	"io"
 	"regexp"
 	"slices"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/absmach/propeller/pkg/execution"
 )
@@ -18,9 +20,11 @@ import (
 type Artifacts func(ctx context.Context, tenant, taskID, digest string) (io.ReadCloser, error)
 
 type Fleet struct {
-	workers  []Worker
-	open     Artifacts
-	rejected atomic.Uint64
+	workers   []Worker
+	open      Artifacts
+	rejected  atomic.Uint64
+	mu        sync.Mutex
+	readiness map[[2]string]health
 }
 
 var _ execution.Readiness = (*Fleet)(nil)
@@ -45,6 +49,31 @@ func NewFleet(workers []Worker, open Artifacts) (*Fleet, error) {
 	}
 
 	return &Fleet{workers: slices.Clone(workers), open: open}, nil
+}
+
+type health struct {
+	seen  time.Time
+	ready bool
+}
+
+// ReadyWorkers counts workers whose latest authenticated readiness
+// observation succeeded in the last minute. It reports whether there were
+// any recent observations. Placement always probes independently.
+func (d *Dispatcher) ReadyWorkers(tenant string) (count int64, observed bool) {
+	f := d.fleet
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	since := time.Now().Add(-time.Minute)
+	for id, h := range f.readiness {
+		if id[0] == tenant && h.seen.After(since) {
+			observed = true
+			if h.ready {
+				count++
+			}
+		}
+	}
+
+	return count, observed
 }
 
 // RejectedReplies counts stale, malformed, incompatible or fenced responses.
@@ -133,6 +162,14 @@ func (f *Fleet) place(ctx context.Context, d deployment, previous string, allowe
 			}
 		}
 		observed, err := f.prepare(ctx, w, d)
+		if ctx.Err() == nil {
+			f.mu.Lock()
+			if f.readiness == nil {
+				f.readiness = make(map[[2]string]health)
+			}
+			f.readiness[[2]string{w.Tenant, w.ID}] = health{seen: time.Now(), ready: err == nil}
+			f.mu.Unlock()
+		}
 		if err == nil {
 			return w, observed, nil
 		}

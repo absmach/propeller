@@ -2,9 +2,10 @@
 
 This opt-in Manager adapter admits MQTT events into the [execution
 store](../../pkg/execution/README.md). It has no worker, publisher or action
-client. Existing deployments start no consumer. An application must compose
-the loop after loading the private [authority](../../pkg/execution/authz/README.md)
-and migrating its execution database. No Manager CLI switch is added here.
+client. Existing deployments start no consumer. Configure a live route
+in the [Manager execution file](../engine/README.md) after loading the
+private [authority](../../pkg/execution/authz/README.md) and migrating the
+execution database. Keep shadow comparisons in a separate process.
 
 ## Deployment
 

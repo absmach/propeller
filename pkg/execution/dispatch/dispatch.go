@@ -104,15 +104,15 @@ func (d *Dispatcher) Dispatch(ctx context.Context, c execution.Claim) error {
 	// have been written if this synchronous check refuses the invocation.
 	var refused error
 	w.beforeInvoke = func() error {
-		refused = d.store.CheckAssignment(call, c.Token, w.ID)
+		refused = d.checkInvocation(call, c.Token, work.Run, w.ID)
 
 		return refused
 	}
 	resp, result, err := d.fleet.exchange(call, w, w.request(invoke, dep, &correlation), args)
 	if refused != nil {
 		why := execution.Denied
-		if !errors.Is(refused, execution.ErrInactive) && !errors.Is(refused, execution.ErrConflict) {
-			why, refused = execution.Unavailable, execution.ErrNotReady
+		if errors.Is(refused, execution.ErrNotReady) {
+			why = execution.Unavailable
 		}
 
 		return d.fail(ctx, c.Token, assignment, why, refused)
@@ -245,6 +245,22 @@ func bind(a execution.Attempt, dep deployment, traceID string) attempt {
 		RunID: a.ID.String(), AttemptID: a.AttemptID.String(), Generation: a.Generation,
 		BudgetMS: budget, ExpiresAtMS: start + budget, TraceID: traceID,
 	}
+}
+
+func (d *Dispatcher) checkInvocation(ctx context.Context, tok execution.Token, run execution.Run, worker string) error {
+	if err := d.authorize(ctx, run, worker); err != nil {
+		if errors.Is(err, execution.ErrNotReady) {
+			return execution.ErrNotReady
+		}
+
+		return execution.ErrUnapproved
+	}
+	err := d.store.CheckAssignment(ctx, tok, worker)
+	if err != nil && !errors.Is(err, execution.ErrInactive) && !errors.Is(err, execution.ErrConflict) {
+		return execution.ErrNotReady
+	}
+
+	return err
 }
 
 func (d *Dispatcher) beforeSend(ctx context.Context, c execution.Claim, err error) error {

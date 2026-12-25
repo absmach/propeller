@@ -161,6 +161,38 @@ func decode(data []byte, extra []Registration) (map[binding]template, error) {
 	return templates, nil
 }
 
+// CheckApproval validates all selectable outputs before the deployment is
+// exposed. A mapped argument must exist in this version and be non-secret.
+func (e *Executor) CheckApproval(a execution.Approval) error {
+	visible := make(map[string]bool, len(a.Function.Inputs))
+	for _, p := range a.Function.Inputs {
+		visible[p.Name] = !p.Secret
+	}
+	for _, action := range a.Actions {
+		t, ok := e.templates[binding{Key: a.Key, Action: action}]
+		if !ok || t.RunAs != a.RunAs || t.Result != a.Function.Result || !t.Payload.available(visible) {
+			return ErrConfig
+		}
+		for _, op := range t.Writes {
+			if !op.Values.available(visible) {
+				return ErrConfig
+			}
+		}
+	}
+
+	return nil
+}
+
+func (f fields) available(visible map[string]bool) bool {
+	for _, m := range f {
+		if param, ok := strings.CutPrefix(m.From, "argument."); ok && !visible[param] {
+			return false
+		}
+	}
+
+	return true
+}
+
 func validID(s string) bool {
 	id, err := uuid.Parse(s)
 

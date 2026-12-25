@@ -119,6 +119,8 @@ func TestDeployment(t *testing.T) {
 	// Every entry point must deny before reaching the unconnected database.
 	ctx := t.Context()
 	k := execution.Key{Tenant: "foreign", TriggerID: "rule"}
+	_, err = r.Registry().PrepareAtom(ctx, execution.Snapshot{Trigger: execution.Trigger{Key: k}})
+	require.ErrorIs(t, err, execution.ErrUnapproved)
 	_, err = r.Registry().Status(ctx, k)
 	require.ErrorIs(t, err, execution.ErrUnapproved)
 	_, err = r.Registry().SetLifecycle(ctx, k, 1, execution.Paused)

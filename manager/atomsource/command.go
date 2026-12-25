@@ -14,6 +14,11 @@ import (
 // Commands use an application-unique, immutable request key. The transport
 // ID identifies a notification only. Recovery has no envelope at all.
 func (s *Service) submit(ctx context.Context, m mapping, id, origin string) error {
+	// AMQP delivery can race the first reconciliation. The pending scan
+	// will revisit this command after the tenant's rules are current.
+	if !s.RulesReady(m.Tenant) {
+		return execution.ErrInactive
+	}
 	bg, err := s.auth.Background(ctx, m.Tenant)
 	if err != nil {
 		return err

@@ -56,6 +56,7 @@ type operatorFixture struct {
 	outage         atomic.Bool
 	withdraw       atomic.Bool
 	revoked        atomic.Bool
+	withdrawStatus atomic.Int32
 	cancellations  atomic.Int32
 }
 
@@ -164,6 +165,11 @@ func (f *operatorFixture) authority(t *testing.T, logger *slog.Logger) *authz.Au
 		i := q.Variables.I
 		allowed := i["tenantId"] == scopes[token] && i["subjectId"] == accounts[token]
 		if f.revoked.Load() && (i["action"] == "activate-"+trigger || i["action"] == "pause-"+trigger) {
+			if code := f.withdrawStatus.Load(); code != 0 {
+				w.WriteHeader(int(code))
+
+				return
+			}
 			allowed = false
 		}
 		if strings.HasPrefix(token, "reader") {
@@ -183,6 +189,27 @@ func (f *operatorFixture) authority(t *testing.T, logger *slog.Logger) *authz.Au
 	require.NoError(t, err)
 
 	return a
+}
+
+func TestOperatorActivationDiagnostics(t *testing.T) {
+	t.Parallel()
+	for code, reason := range map[int]string{401: "unapproved", 503: "unavailable"} {
+		t.Run(reason, func(t *testing.T) {
+			t.Parallel()
+			ctx, f := t.Context(), newOperator(t)
+			saved, err := f.client.Register(ctx, f.snapshot, 0)
+			require.NoError(t, err)
+			f.withdrawStatus.Store(int32(code))
+			f.withdraw.Store(true)
+			_, err = f.client.Activate(ctx, trigger, saved.Generation, f.snapshot.Trigger.Revision)
+			require.ErrorIs(t, err, sdk.ExecutionError{Status: code})
+			f.state.Store(&operator.SourceState{DesiredRevision: 8, Failure: "oversized"})
+			status, err := f.client.TriggerStatus(ctx, trigger)
+			require.NoError(t, err)
+			require.Equal(t, reason, status.Registry.Failure)
+			require.Equal(t, "oversized", status.Upstream.Failure)
+		})
+	}
 }
 
 func TestOperatorGrantChangesDuringReadiness(t *testing.T) {
@@ -568,6 +595,29 @@ func TestOperatorLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, execution.Active, status.Registry.Lifecycle)
 	require.NotContains(t, f.log.String(), secret)
+}
+
+func TestOperatorRetryBusyStream(t *testing.T) {
+	t.Parallel()
+	ctx, f := t.Context(), newOperator(t)
+	f.publish(t, trigger)
+	first := f.accept(t, trigger)
+	claim := f.claim(t, first)
+	require.NoError(t, f.store.Fail(ctx, claim.Token, execution.Assignment{}, execution.Denied))
+	second := f.accept(t, trigger)
+	for offset, id := range []execution.RunID{first, second} {
+		r, err := f.store.Get(ctx, id)
+		require.NoError(t, err)
+		_, err = f.db.ExecContext(ctx, `INSERT INTO execution_stream_origins
+			(tenant,receipt_id,stream_id,queue_name,stream_offset,subtopic,protocol,trace_parent,max_pending,state_key)
+			VALUES ($1,$2,'events','queue',$3,'sensors/test','mqtt','',10,'ordering')`, id.Tenant, r.ReceiptID, offset)
+		require.NoError(t, err)
+	}
+	_, err := f.client.Retry(ctx, first.ID, claim.Generation)
+	require.ErrorIs(t, err, sdk.ExecutionError{Status: http.StatusConflict})
+	r, err := f.store.Get(ctx, first)
+	require.NoError(t, err)
+	require.Equal(t, execution.Failed, r.State)
 }
 
 func TestOperatorCancellation(t *testing.T) {
