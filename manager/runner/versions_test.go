@@ -76,11 +76,10 @@ func TestScheduledVersionPlacements(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
 	tenantID, principal, actor := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	db, old, next := runner.VersionDeployment(t, dir, tenantID, principal)
-	templates, err := filepath.Abs("../../pkg/execution/actions/testdata/templates.json")
-	require.NoError(t, err)
-	config := writeJSON(t, dir, "manager.json", fields{
-		"version": 1, "deploymentFile": "deployment.json", "actionsFile": templates, "scheduleTenants": []string{tenantID},
-	})
+	templates := writeJSON(t, dir, "actions.json", fields{"version": 1, "templates": []fields{}})
+	settings := fields{
+		"version": 1, "deploymentFile": "with-action.json", "actionsFile": templates, "scheduleTenants": []string{tenantID},
+	}
 	policy, invoke := schedulePolicy(t, dir, tenantID, principal)
 	logger := slog.New(slog.DiscardHandler)
 	var store execution.Store
@@ -91,10 +90,16 @@ func TestScheduledVersionPlacements(t *testing.T) {
 		require.NoError(t, err)
 		store, err = execution.NewPostgresStore(db)
 		require.NoError(t, err)
+		config := writeJSON(t, dir, "manager.json", settings)
 
 		return engine.Load(ctx, config, db, store, a, logger)
 	}
 	full := map[string][]string{"task-v1": {"worker-1"}, "task-v2": {"worker-1"}}
+	// Empty templates must reject any selectable output, including an
+	// older grant in an otherwise compute-only deployment.
+	_, err := load(full)
+	require.ErrorIs(t, err, engine.ErrConfig)
+	settings["deploymentFile"] = "deployment.json"
 	e, err := load(full)
 	require.NoError(t, err)
 	key := old.Trigger.Key

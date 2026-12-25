@@ -38,7 +38,7 @@ the Manager and Proplet control network.
 | Field | Purpose |
 | --- | --- |
 | `deploymentFile` | Required [worker routes, approved functions and trigger bindings](../runner/README.md) |
-| `actionsFile` | Required [versioned output templates and destination policies](../../pkg/execution/actions/README.md) |
+| `actionsFile` | Required [output templates and destination policies](../../pkg/execution/actions/README.md). Use `{"version":1,"templates":[]}` for a deployment with no actions. |
 | `atomSourceFile` | Optional [AMQP source, rule projections and command readers](../atomsource/README.md) |
 | `streamFiles` | Optional list of [live FluxMQ routes](../streamsource/README.md), one file per group and stream |
 | `scheduleTenants` | Optional list of deployment tenants with [durable schedules](../../pkg/execution/schedules.md) and a poll grant |

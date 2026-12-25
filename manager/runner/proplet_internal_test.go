@@ -59,6 +59,10 @@ func VersionDeployment(t *testing.T, dir, tenantID, principal string) (db *sql.D
 	next.Function.Digest = fmt.Sprintf("sha256:%x", sha256.Sum256(second))
 	dep.Approvals = []grant{next}
 	require.NoError(t, os.Rename(save(t, dir, cfg), filepath.Join(dir, "only-v2.json")))
+	withAction := old
+	withAction.Actions = []execution.Action{{ActionTemplate: "notify-v1", OutputID: "notice"}}
+	dep.Approvals = []grant{withAction, next}
+	require.NoError(t, os.Rename(save(t, dir, cfg), filepath.Join(dir, "with-action.json")))
 	dep.Approvals = []grant{old, next}
 	save(t, dir, cfg)
 	snapshot := func(g grant, revision int64) execution.Snapshot {

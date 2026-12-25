@@ -130,7 +130,7 @@ func Load(path string, store execution.Store, registry execution.Registry, catal
 
 func decode(data []byte, extra []Registration) (map[binding]template, error) {
 	var cfg config
-	if json.Unmarshal(data, &cfg, json.RejectUnknownMembers(true)) != nil || cfg.Version != 1 || len(cfg.Templates) == 0 {
+	if json.Unmarshal(data, &cfg, json.RejectUnknownMembers(true)) != nil || cfg.Version != 1 || cfg.Templates == nil {
 		return nil, ErrConfig
 	}
 	adapters := make(map[string]Adapter)
