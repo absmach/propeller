@@ -286,8 +286,46 @@ func (u *limitedUpload) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func (a *Artifact) upload(ctx context.Context, e actions.Effect, o *object) error {
+// Lock the live reservation only across exclusive creation. After open, a
+// collector can safely unlink the file even if the renderer is still writing.
+func (a *Artifact) create(ctx context.Context, o *object) (*os.File, error) {
+	conn, err := a.db.Conn(ctx)
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	defer conn.Close()
+	// A canceled caller must not cause database/sql to release the row lock
+	// asynchronously while the filesystem is still creating the object.
+	tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	defer func() { _ = tx.Rollback() }()
+	var id uuid.UUID
+	err = tx.QueryRowContext(ctx, `SELECT object_id FROM execution_artifacts
+		WHERE tenant=$1 AND destination=$2 AND object_id=$3 AND attempt=$4
+			AND state='temporary' AND expires_at>clock_timestamp() FOR UPDATE`,
+		a.cfg.Tenant, a.cfg.Name, o.id, o.attempt).Scan(&id)
+	if err != nil || ctx.Err() != nil {
+		return nil, ErrUnavailable
+	}
 	f, err := a.root.OpenFile(o.name(), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	if tx.Commit() != nil {
+		_ = f.Close()
+		// Only this attempt can promote the new file and it never will.
+		_ = a.root.Remove(o.name())
+
+		return nil, ErrUnavailable
+	}
+
+	return f, nil
+}
+
+func (a *Artifact) upload(ctx context.Context, e actions.Effect, o *object) error {
+	f, err := a.create(ctx, o)
 	if err != nil {
 		return ErrUnavailable
 	}

@@ -166,3 +166,12 @@ func TestStreamRefusalEvidence(t *testing.T) {
 	require.Equal(t, execution.Confirmed, again.Send(ctx, retry(e)))
 	require.Equal(t, 1, published)
 }
+
+// The ordinary Manager/Proxy client can replace tokens on reconnect. Reject it
+// even if it is configured with an acknowledged QoS.
+func TestStreamRejectsOrdinaryPubSub(t *testing.T) {
+	t.Parallel()
+	var client struct{ mqtt.PubSub }
+	_, err := delivery.NewStream(database(t), config(), "target", client)
+	require.ErrorIs(t, err, delivery.ErrConfig)
+}

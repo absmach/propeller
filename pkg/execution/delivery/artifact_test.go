@@ -193,3 +193,43 @@ func TestCleanupRetainsOrphanUntilDirectorySync(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
 }
+
+func TestCollectionBeforeCreate(t *testing.T) {
+	t.Parallel()
+	ctx, db, cfg := t.Context(), database(t), config()
+	e := effect(cfg)
+	var bucket *delivery.Artifact
+	var dir string
+	var checks int
+	cfg.Authorize = func(ctx context.Context, access delivery.Access) error {
+		if access.Operation == delivery.Render {
+			checks++
+		}
+		if checks == 2 {
+			// Resume the writer after another replica collected the reservation.
+			res, err := db.ExecContext(ctx, `UPDATE execution_artifacts SET expires_at=clock_timestamp()-interval '1 second' WHERE attempt=$1`, e.AttemptID)
+			require.NoError(t, err)
+			n, err := res.RowsAffected()
+			require.NoError(t, err)
+			require.Equal(t, int64(1), n)
+			collected, err := bucket.Cleanup(ctx, 1)
+			require.NoError(t, err)
+			require.Equal(t, 1, collected)
+		}
+
+		return nil
+	}
+	bucket, dir = artifact(t, db, cfg, "text/csv", func(context.Context, actions.Effect, io.Writer) error {
+		t.Fatal("expired reservation started rendering")
+
+		return nil
+	})
+	require.Equal(t, execution.NotSent, bucket.Send(ctx, e))
+	require.Equal(t, 2, checks)
+	files, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, files)
+	var remaining int
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT count(*) FROM execution_artifacts").Scan(&remaining))
+	require.Zero(t, remaining)
+}

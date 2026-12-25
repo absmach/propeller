@@ -12,9 +12,9 @@ import (
 	"github.com/absmach/propeller/pkg/mqtt"
 )
 
-// Publisher is the publish-only subset of mqtt.PubSub. Supply an isolated
-// application publisher with acknowledgement and bounded write time. Only
-// wrap mqtt.ErrNotSubmitted when an enqueue is known to have been refused.
+// Publisher returns nil only for a broker acknowledgement of this publish.
+// Use mqtt.NewAcknowledgedPublisher or a trusted equivalent. Only wrap
+// mqtt.ErrNotSubmitted when an enqueue is known to have been refused.
 type Publisher interface {
 	Publish(ctx context.Context, topic string, msg any) error
 }
@@ -28,7 +28,10 @@ type Stream struct {
 
 func NewStream(db *sql.DB, cfg Config, channel string, publisher Publisher) (*Stream, error) {
 	b, err := bind(db, cfg)
-	if err != nil || publisher == nil || !identifier.MatchString(channel) {
+	// Ordinary PubSub clients can replay and replace tokens across reconnect.
+	// Their successful completion is insufficient evidence for the ledger.
+	_, ordinary := publisher.(mqtt.PubSub)
+	if err != nil || publisher == nil || ordinary || !identifier.MatchString(channel) {
 		return nil, ErrConfig
 	}
 

@@ -70,9 +70,32 @@ a browser, component, operator retry handler or reconciliation worker.
 
 ### Stream
 
-`NewStream(db, cfg, channel, publisher)` accepts the publish-only subset of
-`mqtt.PubSub`. Use a dedicated application connection with acknowledged QoS,
-a short transport timeout and ACLs restricted to
+Open a dedicated application session using the deployment's TLS broker
+address, for example `tls://broker.internal:8883`. Supply a unique client ID
+and credentials scoped to the one output topic.
+
+```go
+publisher, err := mqtt.NewAcknowledgedPublisher(address, id, username, password, 5*time.Second, tlsConfig)
+if err != nil {
+    return err
+}
+defer publisher.Close() // keep this scope alive until the host drains all calls
+stream, err := delivery.NewStream(db, cfg, channel, publisher)
+if err != nil {
+    return err
+}
+reg := actions.Registration{Name: cfg.Name, Adapter: stream}
+```
+
+This publisher owns one clean MQTT 3.1.1 session with QoS 1. It waits for
+PUBACK, disables automatic reconnect and connection retries, and never shares
+its in-memory packet store with another session. Ordinary `mqtt.PubSub`
+clients are rejected at registration. They retain automatic reconnect for
+Manager and Proxy, where Paho can complete an old token while replacing it
+for replay before the broker acknowledges anything. Do not wrap such a
+client as a custom publisher.
+
+Use a short transport timeout and ACLs restricted to
 `m/{tenant}/c/{channel}/outputs/{name}`. Keep this identity out of the input
 publisher list. Never share control, artifact or input credentials. The
 [stream source](../../../manager/streamsource/README.md) excludes output topics.
@@ -86,6 +109,8 @@ and `propellerOrigin` with original tenant, source, event ID and actor. Metadata
 comes from the verified input. Downstream consumers must deduplicate by
 delivery ID because the broker can redeliver.
 
+After connection loss, drain in-flight calls, close the publisher and
+recreate the registration with a fresh session. Keep the same ledger.
 A wait that expires before acquiring publish capacity or a disconnected
 client that refuses the message can retry with the same delivery ID.
 Custom publishers may wrap `mqtt.ErrNotSubmitted` only with proof that no
@@ -116,6 +141,10 @@ The winning reference is an opaque UUID, media type, size and SHA-256.
 `Download(ctx, tenant, actor, ref)` verifies the exact reference and file before
 returning bytes and rechecks permission before release. Never expose paths,
 temporary objects or a public bucket URL.
+
+Exclusive creation holds a row lock on the unexpired temporary reservation.
+If cleanup got there first, creation stops before opening the file. The
+adapter releases the lock before rendering or calling application code.
 
 Run `Cleanup(ctx, limit)` periodically with a batch of 1 to 64. Abandoned
 uploads become eligible after ten minutes. A database claim makes an orphan
@@ -207,16 +236,16 @@ produce `unknown`. A negative search cannot prove non-acceptance.
 
 Use Go 1.27.3 and a disposable PostgreSQL 15 database with schema privileges.
 Each test migrates a unique schema and drops only that schema. The tests use
-private temporary filesystem buckets, a simulated application publisher,
+private temporary filesystem buckets, a Paho client with a simulated broker,
 loopback TLS gateways and synthetic CSV and PDF bytes. No live deliveries,
 broker or external renderer are required.
 
 ```sh
 export PROPELLER_EXECUTION_TEST_DSN='<disposable PostgreSQL DSN>'
-go test -race -shuffle=on -count=5 ./pkg/execution/delivery
+go test -race -shuffle=on -count=5 ./pkg/mqtt ./pkg/execution/delivery
 go test -race -count=1 ./pkg/execution/...
-go vet ./pkg/execution/...
-golangci-lint run --allow-serial-runners ./pkg/execution/delivery
+go vet ./pkg/mqtt ./pkg/execution/...
+golangci-lint run --allow-serial-runners ./pkg/mqtt ./pkg/execution/delivery
 ```
 
 The PostgreSQL tests skip when the DSN is absent. The wider execution suite
