@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json/jsontext"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -191,18 +192,20 @@ func TestCancellationSurvivesRestart(t *testing.T) {
 	ctx, db := t.Context(), database(t)
 	started := make(chan request, 1)
 	signal := make(chan request, 1)
-	release := make(chan struct{})
+	resume := make(chan struct{})
 	w := worker(t, "worker-a", func(r request, _ []byte) (reply, []byte) {
 		switch r.Method {
 		case invoke:
 			started <- r
-			<-release
+			<-resume
 
 			return reply{Request: r, Status: "completed"}, []byte("true")
 		case cancel:
 			signal <- r
 
 			return reply{Request: r, Status: "cancelled"}, nil
+		case release:
+			return reply{Request: r, Status: "released"}, nil
 		case check, load:
 			return reply{Request: r, Status: "ready"}, nil
 		default:
@@ -221,7 +224,7 @@ func TestCancellationSurvivesRestart(t *testing.T) {
 	}
 	next := manager(t, db, w)
 	err := next.Cancel(ctx, c.RunID, c.Generation)
-	close(release)
+	close(resume)
 	require.NoError(t, err)
 	require.Equal(t, req.Attempt, (<-signal).Attempt)
 	require.ErrorIs(t, <-result, execution.ErrConflict)
@@ -320,4 +323,74 @@ func TestRecomputeAfterReplyBeforeCommit(t *testing.T) {
 	require.Equal(t, "worker-b", a.WorkerID)
 	require.Equal(t, int32(2), calls.Load())
 	require.Equal(t, execution.Apply, claim(t, second, c.RunID).Stage)
+}
+
+func TestRetryRotatesPastLastAssignmentInMixedPool(t *testing.T) {
+	t.Parallel()
+	ctx, db := t.Context(), database(t)
+	var skipped, busy, healthy atomic.Int32
+	var workers []Worker
+	for i := range execution.MaxAttempts - 1 {
+		workers = append(workers, worker(t, fmt.Sprintf("old-%d", i), func(r request, _ []byte) (reply, []byte) {
+			if r.Method != check {
+				skipped.Add(1)
+			}
+			r.Version++
+
+			return reply{Request: r, Status: "ready"}, nil
+		}))
+	}
+	saturated := worker(t, "busy", func(r request, _ []byte) (reply, []byte) {
+		if r.Method == invoke {
+			busy.Add(1)
+
+			return reply{Request: r, Status: "busy"}, nil
+		}
+
+		return reply{Request: r, Status: "ready"}, nil
+	})
+	denied := worker(t, "denied", func(r request, _ []byte) (reply, []byte) {
+		skipped.Add(1)
+
+		return reply{Request: r, Status: "ready"}, nil
+	})
+	available := worker(t, "available", func(r request, _ []byte) (reply, []byte) {
+		if r.Method == invoke {
+			healthy.Add(1)
+
+			return reply{Request: r, Status: "completed"}, []byte("true")
+		}
+
+		return reply{Request: r, Status: "ready"}, nil
+	})
+	workers = append(workers, saturated, denied, available)
+	restart := func() *Dispatcher {
+		d := manager(t, db, saturated)
+		f, err := NewFleet(workers, artifact(nil))
+		require.NoError(t, err)
+		d.fleet = f
+		d.authorize = func(ctx context.Context, r execution.Run, id string) error {
+			if id == "denied" {
+				return execution.ErrUnapproved
+			}
+
+			return permit(ctx, r, id)
+		}
+
+		return d
+	}
+	first := restart()
+	c := begin(t, first)
+	require.ErrorIs(t, first.Dispatch(ctx, c), execution.ErrNotReady)
+	_, err := db.ExecContext(ctx, `UPDATE execution_runs SET due_at=clock_timestamp() WHERE tenant=$1 AND run_id=$2`, c.Tenant, c.ID)
+	require.NoError(t, err)
+	second := restart()
+	next := claim(t, second, c.RunID)
+	require.NotEqual(t, c.AttemptID, next.AttemptID)
+	require.ErrorIs(t, second.Dispatch(ctx, c), execution.ErrConflict)
+	require.NoError(t, second.Dispatch(ctx, next))
+	require.Equal(t, execution.Apply, claim(t, second, c.RunID).Stage)
+	require.Zero(t, skipped.Load())
+	require.Equal(t, int32(1), busy.Load())
+	require.Equal(t, int32(1), healthy.Load())
 }

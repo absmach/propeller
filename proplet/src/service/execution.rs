@@ -43,6 +43,7 @@ struct Attempt {
 enum Method {
     Check,
     Load,
+    Release,
     Invoke,
     Cancel,
 }
@@ -71,6 +72,9 @@ struct Endpoint {
     pool: String,
     runtime: Arc<dyn Runtime>,
     active: Mutex<HashMap<Uuid, Attempt>>,
+    // A release cannot acknowledge a missing binding while its cold load
+    // is still preparing to publish. Invocations and cancellation stay independent.
+    cache_change: tokio::sync::Mutex<()>,
 }
 
 pub(super) struct Server {
@@ -117,6 +121,7 @@ impl Server {
                 pool,
                 runtime,
                 active: Mutex::default(),
+                cache_change: tokio::sync::Mutex::new(()),
             },
         }))
     }
@@ -159,7 +164,7 @@ impl Server {
         match req.method {
             Method::Invoke => ensure!(n > 0 && n <= req.deployment.function.limits.input_bytes),
             Method::Load => ensure!(n > 0),
-            Method::Check | Method::Cancel => ensure!(n == 0),
+            Method::Check | Method::Release | Method::Cancel => ensure!(n == 0),
         }
         let mut body = vec![0; n];
         stream.read_exact(&mut body).await?;
@@ -223,9 +228,18 @@ impl Endpoint {
                 "ready"
             }
             (Method::Load, None) => {
+                let _change = self.cache_change.try_lock().map_err(|_| Busy)?;
                 runtime.load(d, body).await?;
                 runtime.ready(d)?;
                 "ready"
+            }
+            (Method::Release, None) => {
+                let _change = self.cache_change.try_lock().map_err(|_| Busy)?;
+                runtime.ready(d)?;
+                if !runtime.unload(d) {
+                    return Err(MissingCode);
+                }
+                "released"
             }
             (Method::Invoke, Some(a)) => {
                 let now = SystemTime::now()
@@ -294,6 +308,7 @@ mod tests {
             tenant: "warehouse-a".into(),
             pool: "reviewed".into(),
             active: Mutex::default(),
+            cache_change: tokio::sync::Mutex::new(()),
             runtime: Arc::new(
                 WasmtimeRuntime::new_with_options(false, false, false, vec![], 8222, None, false)
                     .unwrap(),
@@ -346,12 +361,13 @@ mod tests {
                 endpoint.process(&req, ARGS.to_vec()).await.unwrap(),
                 ("completed", b"true".to_vec())
             );
-            assert!(
-                endpoint
-                    .runtime
-                    .triggered()
-                    .unwrap()
-                    .unload(&req.deployment)
+            let mut release = request();
+            release.method = Method::Release;
+            release.attempt = None;
+            release.deployment = req.deployment.clone();
+            assert_eq!(
+                endpoint.process(&release, vec![]).await.unwrap().0,
+                "released"
             );
             assert_eq!(
                 endpoint.process(&req, ARGS.to_vec()).await,
@@ -360,6 +376,51 @@ mod tests {
             req.method = Method::Check;
             req.attempt = None;
         }
+    }
+
+    #[tokio::test]
+    async fn release_is_scoped_to_the_exact_binding_and_excludes_concurrent_loads() {
+        let endpoint = endpoint();
+        let wire: Value = serde_json::from_str(include_str!(
+            "../../../pkg/execution/dispatch/testdata/released.json"
+        ))
+        .unwrap();
+        let mut req: Request = serde_json::from_value(wire["request"].clone()).unwrap();
+        let reply = Reply {
+            request: &req,
+            status: "released",
+        };
+        assert_eq!(serde_json::to_value(reply).unwrap(), wire);
+
+        let bytes = wat::parse_str(COMPONENT).unwrap();
+        req.deployment.function.digest = format!("sha256:{}", hex::encode(digest(&SHA256, &bytes)));
+        let runtime = endpoint.runtime.triggered().unwrap();
+        runtime.load(&req.deployment, bytes).await.unwrap();
+        let change = endpoint.cache_change.lock().await;
+        assert_eq!(
+            endpoint.process(&req, vec![]).await,
+            Err(ExecutionError::Busy)
+        );
+        drop(change);
+
+        req.attempt = request().attempt;
+        assert_eq!(
+            endpoint.process(&req, vec![]).await,
+            Err(ExecutionError::InvalidInput)
+        );
+        req.attempt = None;
+        req.deployment.function.limits.input_bytes += 1;
+        assert_eq!(
+            endpoint.process(&req, vec![]).await,
+            Err(ExecutionError::DeploymentMismatch)
+        );
+        req.deployment.function.limits.input_bytes -= 1;
+        runtime.ready(&req.deployment).unwrap();
+        assert_eq!(endpoint.process(&req, vec![]).await.unwrap().0, "released");
+        assert_eq!(
+            endpoint.process(&req, vec![]).await,
+            Err(ExecutionError::MissingCode)
+        );
     }
 
     #[tokio::test]
@@ -425,6 +486,16 @@ mod tests {
             endpoint.process(&invoke, ARGS.to_vec()).await,
             Err(ExecutionError::Duplicate)
         );
+        // Removing the binding must leave the already running call cancellable.
+        let mut release = request();
+        release.method = Method::Release;
+        release.attempt = None;
+        release.deployment = invoke.deployment.clone();
+        assert_eq!(
+            endpoint.process(&release, vec![]).await.unwrap().0,
+            "released"
+        );
+        assert!(poll!(&mut pending).is_pending());
         cancel.attempt.as_mut().unwrap().generation += 1;
         assert_eq!(
             endpoint.process(&cancel, vec![]).await.unwrap().0,

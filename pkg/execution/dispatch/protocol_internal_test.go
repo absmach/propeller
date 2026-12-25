@@ -233,3 +233,27 @@ func TestMixedCapabilities(t *testing.T) {
 		require.ErrorIs(t, err, ErrIncompatible)
 	}
 }
+
+func TestReleaseRequiresExactRouteAndReply(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile("testdata/released.json")
+	require.NoError(t, err)
+	var wire reply
+	require.NoError(t, json.Unmarshal(raw, &wire, json.RejectUnknownMembers(true)))
+	require.Equal(t, release, wire.Request.Method)
+	require.Nil(t, wire.Request.Attempt)
+	require.Equal(t, "released", wire.Status)
+	dep := fixture(t).Request.Deployment
+	require.Equal(t, dep, wire.Request.Deployment)
+	w := worker(t, wire.Request.WorkerID, func(r request, _ []byte) (reply, []byte) {
+		r.Deployment.TaskID = "other"
+
+		return reply{Request: r, Status: wire.Status}, nil
+	})
+	f, err := NewFleet([]Worker{w}, artifact(nil))
+	require.NoError(t, err)
+	require.ErrorIs(t, f.Release(t.Context(), "other", w.ID, dep.TaskID, dep.Function), ErrIncompatible)
+	require.ErrorIs(t, f.Release(t.Context(), w.Tenant, "other", dep.TaskID, dep.Function), ErrIncompatible)
+	require.ErrorIs(t, f.Release(t.Context(), w.Tenant, w.ID, dep.TaskID, dep.Function), ErrStale)
+	require.Equal(t, uint64(1), f.RejectedReplies())
+}

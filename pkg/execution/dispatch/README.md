@@ -106,6 +106,7 @@ includes queue time. The Manager also enforces the absolute deadline.
 | --- | --- | --- |
 | `check` | Empty | `ready`, empty |
 | `load` | Exact component bytes | `ready`, empty |
+| `release` | Empty, no `attempt` | `released` or `missing_code`, empty |
 | `invoke` | JSON array of ordered `execution.Argument` records | `completed`, one JSON scalar |
 | `cancel` | Empty | `cancelled` or `not_running`, empty |
 
@@ -117,11 +118,38 @@ the same task cannot replace it. Use a new task for a changed manifest.
 This profile rejects secret parameters. Cache loss between check and invoke
 requires a fresh attempt. A later probe reloads the same version.
 
+## Releasing obsolete deployments
+
+A worker keeps up to 16 ready deployments per tenant and 64 overall.
+Compiled images also have byte limits of 128 MiB per tenant and 256 MiB per
+worker. When a pool fills, a new load can return `busy`. To make room, an
+authorized Manager can call
+`fleet.Release(ctx, tenant, workerID, taskID, function)` on each worker that
+cached an obsolete revision. Use the full reviewed manifest and the trusted
+worker route. Upgrade Proplets first. A peer that lacks `release` may close
+the connection without acknowledgement.
+
+The [release reply](testdata/released.json) echoes the entire header over
+the same pinned TLS channel. A different manifest for the same task returns
+`deployment_mismatch` and preserves the existing binding. A missing binding
+is already released. If a cache change is in progress the worker reports
+`busy`. Retry the exact request with a fresh request ID after contention
+or a lost acknowledgement.
+
+Release frees a binding slot. Running invocations retain their charged
+image and remain cancellable. Queued calls recheck readiness before use.
+Retire or pause the trigger separately to stop new work. A later authorized
+probe, including rollback or an older pinned run, can load the exact
+reviewed bytes again. Never reuse a task ID for different code.
+
 ## Failure and recovery
 
 * A missing or unauthorized route, bad artifact or incompatible protocol
   returns an explicit error. Denied and rejected computations fail closed.
   A compatible worker that is temporarily unavailable can be retried.
+  Each retry starts after the last assigned worker found in the previous
+  five attempts, wraps once, and checks authorization and readiness again.
+  With no prior assignment in the pool it starts at the first route.
 * `Assign` commits before sending arguments. Match every reply header
   field against the request on that authenticated connection. A wrong,
   duplicate, unknown or late reply cannot complete another attempt.
@@ -145,6 +173,8 @@ Run `go test -race ./pkg/execution/... ./manager ./tools/ci/evaluate` with
 with schema creation privileges. The dispatch tests create and drop only
 their own random schemas. Omit the variable to skip database checks.
 
+Run `CGO_ENABLED=0 go test ./pkg/execution/dispatch` for portable tests.
+The optional integration test uses cgo to assemble the Wasm fixture.
 Build the Proplet with `cargo build --locked` in `proplet` and point
 `PROPELLER_EXECUTION_TEST_PROPLET` at that binary to enable `TestProplet`.
 It starts a real process twice on loopback with temporary credentials and

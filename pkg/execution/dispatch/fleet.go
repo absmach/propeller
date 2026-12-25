@@ -54,9 +54,42 @@ func (f *Fleet) RejectedReplies() uint64 { return f.rejected.Load() }
 // Check probes live state on every activation, resume and placement. There is
 // no positive Manager cache that can survive loss of code on the Proplet.
 func (f *Fleet) Check(ctx context.Context, tenant, taskID string, fn execution.FunctionVersion) (execution.Confirmation, error) {
-	_, observed, err := f.place(ctx, deployment{Tenant: tenant, TaskID: taskID, Function: fn}, 1, nil)
+	_, observed, err := f.place(ctx, deployment{Tenant: tenant, TaskID: taskID, Function: fn}, "", nil)
 
 	return observed, err
+}
+
+// Release drops one exact cache binding on a trusted worker after the caller
+// has authorized retirement. It does not cancel calls or revoke a revision.
+// Missing code is already released, so a lost acknowledgement is safe to retry.
+func (f *Fleet) Release(ctx context.Context, tenant, workerID, taskID string, fn execution.FunctionVersion) error {
+	ctx, stop := context.WithTimeout(ctx, checkTimeout)
+	defer stop()
+	for i := range f.workers {
+		w := &f.workers[i]
+		if w.Tenant != tenant || w.ID != workerID || w.Pool != fn.Pool {
+			continue
+		}
+		dep := deployment{Tenant: tenant, TaskID: taskID, Function: fn}
+		resp, _, err := f.exchange(ctx, *w, w.request(release, dep, nil), nil)
+		if err != nil {
+			return err
+		}
+		switch resp.Status {
+		case "released", missingCode:
+			return nil
+		case workerBusy:
+			return execution.ErrNotReady
+		case deploymentMismatch:
+			return execution.ErrMismatch
+		case "denied":
+			return execution.ErrUnapproved
+		default:
+			return ErrIncompatible
+		}
+	}
+
+	return ErrIncompatible
 }
 
 func (f *Fleet) exchange(ctx context.Context, w Worker, req request, body []byte) (reply, []byte, error) {
@@ -68,22 +101,25 @@ func (f *Fleet) exchange(ctx context.Context, w Worker, req request, body []byte
 	return resp, result, err
 }
 
-func (f *Fleet) place(ctx context.Context, d deployment, generation int64, allowed func(Worker) bool) (Worker, execution.Confirmation, error) {
+func (f *Fleet) place(ctx context.Context, d deployment, previous string, allowed func(Worker) bool) (Worker, execution.Confirmation, error) {
 	ctx, stop := context.WithTimeout(ctx, loadTimeout+checkTimeout)
 	defer stop()
-	// A retry starts at a different candidate even if the previous worker
-	// still answers probes but lost replies or was saturated during invoke.
+	// Ineligible routes can occur anywhere in the pool. Rotate from the
+	// durable assignment, then recheck permissions and readiness on every hop.
+	start := 0
 	var candidates []int
 	for i := range f.workers {
 		w := &f.workers[i]
 		if w.Tenant == d.Tenant && w.Pool == d.Function.Pool {
 			candidates = append(candidates, i)
+			if w.ID == previous {
+				start = len(candidates)
+			}
 		}
 	}
-	if len(candidates) == 0 || generation <= 0 {
+	if len(candidates) == 0 {
 		return Worker{}, execution.Confirmation{}, ErrIncompatible
 	}
-	start := int((generation - 1) % int64(len(candidates)))
 	outcome := execution.ErrUnapproved
 	for i := range candidates {
 		w := f.workers[candidates[(start+i)%len(candidates)]]
@@ -134,9 +170,9 @@ func (f *Fleet) prepare(ctx context.Context, w Worker, d deployment) (execution.
 			Ready: true, TaskID: observed.TaskID, Digest: fn.Digest, Export: fn.Export,
 			InterfaceVersion: fn.InterfaceVersion, Pool: fn.Pool,
 		}, nil
-	case "busy", "deadline", missingCode:
+	case workerBusy, "deadline", missingCode:
 		return execution.Confirmation{}, execution.ErrNotReady
-	case "digest_mismatch", "signature_mismatch", "deployment_mismatch", "invalid_component":
+	case "digest_mismatch", "signature_mismatch", deploymentMismatch, "invalid_component":
 		return execution.Confirmation{}, execution.ErrMismatch
 	default:
 		return execution.Confirmation{}, ErrIncompatible

@@ -20,12 +20,14 @@ import (
 )
 
 const (
-	missingCode  = "missing_code"
-	Version      = 1
-	maxHeader    = 128 << 10
-	maxBody      = 16 << 20
-	checkTimeout = 3 * time.Second
-	loadTimeout  = 35 * time.Second
+	missingCode        = "missing_code"
+	workerBusy         = "busy"
+	deploymentMismatch = "deployment_mismatch"
+	Version            = 1
+	maxHeader          = 128 << 10
+	maxBody            = 16 << 20
+	checkTimeout       = 3 * time.Second
+	loadTimeout        = 35 * time.Second
 )
 
 var (
@@ -64,10 +66,11 @@ type attempt struct {
 type method string
 
 const (
-	check  method = "check"
-	load   method = "load"
-	invoke method = "invoke"
-	cancel method = "cancel"
+	check   method = "check"
+	load    method = "load"
+	release method = "release"
+	invoke  method = "invoke"
+	cancel  method = "cancel"
 )
 
 type request struct {

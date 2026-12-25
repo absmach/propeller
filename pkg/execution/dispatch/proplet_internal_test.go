@@ -1,3 +1,5 @@
+//go:build cgo
+
 package dispatch
 
 import (
@@ -110,6 +112,7 @@ func TestProplet(t *testing.T) {
 		other.Function.ID = "different-version"
 		_, err = f.Check(ctx, other.Tenant, other.TaskID, other.Function)
 		require.ErrorIs(t, err, execution.ErrMismatch)
+		exerciseRelease(t, ctx, f, w, wrong, dep)
 		a := attempt{RunID: uuid.NewString(), AttemptID: uuid.NewString(), Generation: 1, BudgetMS: 2000, ExpiresAtMS: time.Now().Add(2 * time.Second).UnixMilli(), TraceID: "test"}
 		resp, result, err := w.exchange(ctx, w.request(invoke, dep, &a), []byte(`[{"name":"reading","type":"f64","value":97},{"name":"limit","type":"f64","value":90}]`))
 		require.NoError(t, err)
@@ -144,4 +147,46 @@ func cancelProplet(t *testing.T, ctx context.Context, w Worker, dep deployment, 
 		return err == nil && r.Status == "cancelled"
 	}, time.Second, 20*time.Millisecond)
 	require.Equal(t, "cancelled", <-result)
+}
+
+// The tenant has one reviewed binding already. Fill its remaining slots, then
+// make room for a newer task without restarting the worker or changing its limits.
+func exerciseRelease(t *testing.T, ctx context.Context, f *Fleet, w, wrong Worker, dep deployment) {
+	t.Helper()
+	for i := 2; i <= 16; i++ {
+		_, err := f.Check(ctx, w.Tenant, fmt.Sprintf("task-%d", i), dep.Function)
+		require.NoError(t, err)
+	}
+	_, err := f.Check(ctx, w.Tenant, "task-17", dep.Function)
+	require.ErrorIs(t, err, execution.ErrNotReady)
+
+	_, _, err = wrong.exchange(ctx, wrong.request(release, dep, nil), nil)
+	require.ErrorIs(t, err, execution.ErrNotReady)
+	other := dep.Function
+	other.ID = "foreign-version"
+	require.ErrorIs(t, f.Release(ctx, w.Tenant, w.ID, dep.TaskID, other), execution.ErrMismatch)
+	resp, _, err := w.exchange(ctx, w.request(check, dep, nil), nil)
+	require.NoError(t, err)
+	require.Equal(t, "ready", resp.Status)
+
+	for range 2 {
+		require.NoError(t, f.Release(ctx, w.Tenant, w.ID, dep.TaskID, dep.Function))
+	}
+	resp, _, err = w.exchange(ctx, w.request(check, dep, nil), nil)
+	require.NoError(t, err)
+	require.Equal(t, missingCode, resp.Status)
+	_, err = f.Check(ctx, w.Tenant, "task-17", dep.Function)
+	require.NoError(t, err)
+
+	// Reject a changed artifact during recovery, then reload the original
+	// manifest for the invocation that follows. Leave a slot for cancellation.
+	require.NoError(t, f.Release(ctx, w.Tenant, w.ID, "task-17", dep.Function))
+	corrupt, err := NewFleet([]Worker{w}, artifact([]byte("corrupt")))
+	require.NoError(t, err)
+	_, err = corrupt.Check(ctx, w.Tenant, dep.TaskID, dep.Function)
+	require.ErrorIs(t, err, execution.ErrMismatch)
+	observed, err := f.Check(ctx, w.Tenant, dep.TaskID, dep.Function)
+	require.NoError(t, err)
+	require.Equal(t, dep.Function.Digest, observed.Digest)
+	require.NoError(t, f.Release(ctx, w.Tenant, w.ID, "task-2", dep.Function))
 }

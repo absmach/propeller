@@ -53,8 +53,12 @@ func (d *Dispatcher) Dispatch(ctx context.Context, c execution.Claim) error {
 	if err != nil || int64(len(args)) > dep.Function.Limits.InputBytes {
 		return d.beforeSend(ctx, c, execution.ErrInvalid)
 	}
+	previous, err := d.previousWorker(ctx, c)
+	if err != nil {
+		return d.beforeSend(ctx, c, err)
+	}
 	allowed := func(w Worker) bool { return d.authorize(ctx, work.Run, w.ID) == nil }
-	w, _, err := d.fleet.place(ctx, dep, c.Generation, allowed)
+	w, _, err := d.fleet.place(ctx, dep, previous, allowed)
 	if err != nil {
 		return d.beforeSend(ctx, c, err)
 	}
@@ -159,6 +163,27 @@ func (d *Dispatcher) pinned(ctx context.Context, r execution.Run) (deployment, e
 	return deployment{Tenant: r.Tenant, TaskID: r.TaskID, Function: s.Function}, nil
 }
 
+// An expired lease can have no assignment. Look back through at most one
+// retry budget to find the most recent worker with committed dispatch intent.
+func (d *Dispatcher) previousWorker(ctx context.Context, c execution.Claim) (string, error) {
+	if c.Generation <= 1 {
+		return "", nil
+	}
+	after := max(0, c.Generation-1-execution.MaxAttempts)
+	rows, err := d.store.Attempts(ctx, c.RunID, after, execution.MaxAttempts)
+	if err != nil {
+		return "", err
+	}
+	for i := len(rows) - 1; i >= 0; i-- {
+		a := &rows[i]
+		if a.Generation < c.Generation && a.Stage == execution.Compute && a.WorkerID != "" {
+			return a.WorkerID, nil
+		}
+	}
+
+	return "", nil
+}
+
 // current also works after the lease was canceled or the Manager restarted.
 func (d *Dispatcher) current(ctx context.Context, id execution.RunID, generation int64) (execution.Attempt, error) {
 	rows, err := d.store.Attempts(ctx, id, generation-1, 1)
@@ -213,7 +238,7 @@ func (d *Dispatcher) finish(ctx context.Context, t execution.Token, a execution.
 		if errors.Is(err, execution.ErrInvalid) {
 			err = d.fail(ctx, t, a, execution.InvalidResult, execution.ErrInvalid)
 		}
-	case "busy", missingCode, "deadline", "host_timeout", "cancelled":
+	case workerBusy, missingCode, "deadline", "host_timeout", "cancelled":
 		// Cache loss between check and invoke is a fresh attempt, never a
 		// second publication of this intent. The next placement reloads.
 		err = d.fail(ctx, t, a, execution.Unavailable, execution.ErrNotReady)
@@ -222,7 +247,7 @@ func (d *Dispatcher) finish(ctx context.Context, t execution.Token, a execution.
 	case "denied":
 		err = d.fail(ctx, t, a, execution.Denied, execution.ErrUnapproved)
 	case "unsupported", "invalid_profile", "invalid_component", "digest_mismatch", "signature_mismatch",
-		"deployment_mismatch", "invalid_input", "input_limit", "memory_limit", "table_limit", "resource_limit", "trap":
+		deploymentMismatch, "invalid_input", "input_limit", "memory_limit", "table_limit", "resource_limit", "trap":
 		err = d.fail(ctx, t, a, execution.Rejected, ErrIncompatible)
 	default:
 		d.fleet.rejected.Add(1)
