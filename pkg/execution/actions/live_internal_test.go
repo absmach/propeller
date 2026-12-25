@@ -458,6 +458,15 @@ func (s changeAtReservation) BeginAction(ctx context.Context, tok execution.Toke
 	return s.Store.BeginAction(ctx, tok, key)
 }
 
+// A source hold leaves operator status active but blocks new effects.
+type heldSource struct {
+	execution.Registry
+}
+
+func (heldSource) Active(context.Context, execution.Key) (execution.Snapshot, error) {
+	return execution.Snapshot{}, execution.ErrInactive
+}
+
 // Change a grant or credential only after the first authorization succeeded.
 // Both delivery paths must refuse stale permission and preserve an unsent
 // retry only when current authority is temporarily unavailable.
@@ -483,6 +492,12 @@ func (f *fixture) reservationChecks(t *testing.T) {
 		require.ErrorIs(t, e.Apply(ctx, c), execution.ErrUnapproved)
 		require.Equal(t, "refused", s.check(t, c, execution.Failed, execution.ActionFailed).Reason)
 		s.Actions = grants
+
+		c = s.pending(t, path+"-source")
+		e.store = changeAtReservation{Store: s.store, change: func() { e.registry = heldSource{s.registry} }}
+		require.ErrorIs(t, e.Apply(ctx, c), execution.ErrInactive)
+		require.Equal(t, "refused", s.check(t, c, execution.Failed, execution.ActionFailed).Reason)
+		e.registry = s.registry
 
 		writer := filepath.Join(f.dir, "writer")
 		token := readFile(t, writer)
