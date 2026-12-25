@@ -5,6 +5,15 @@ import (
 	"errors"
 )
 
+type publicationCheckKey struct{}
+
+// WithPublicationCheck binds the requesting operator's authorization to this
+// activation or resume. Worker readiness may take long enough for that grant
+// to change. The registry repeats the check without holding a database lock.
+func WithPublicationCheck(ctx context.Context, check func(context.Context, Key) error) context.Context {
+	return context.WithValue(ctx, publicationCheckKey{}, check)
+}
+
 // Activate publishes the latest draft or rolls back to a previously verified
 // revision. A pending attempt can be retried after a crash with the current
 // generation. A newer save, activation or retirement fences old replies.
@@ -68,7 +77,18 @@ func (r *PostgresRegistry) check(ctx context.Context, key Key, s Snapshot) error
 
 	// The worker check may outlive a catalog grant. Both publication and
 	// resume must still be approved when the readiness response arrives.
-	return r.validate(ctx, key, s)
+	if err := r.validate(ctx, key, s); err != nil {
+		return err
+	}
+	if check, ok := ctx.Value(publicationCheckKey{}).(func(context.Context, Key) error); ok {
+		if check == nil {
+			return ErrUnapproved
+		}
+
+		return check(ctx, key)
+	}
+
+	return nil
 }
 
 // Persist only stable reason codes, never provider errors or arguments.

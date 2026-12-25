@@ -52,7 +52,10 @@ type operatorFixture struct {
 	log            bytes.Buffer
 	actor, foreign string
 	state          atomic.Pointer[operator.SourceState]
+	afterRead      atomic.Pointer[func() error]
 	outage         atomic.Bool
+	withdraw       atomic.Bool
+	revoked        atomic.Bool
 	cancellations  atomic.Int32
 }
 
@@ -68,7 +71,11 @@ func (f *operatorFixture) Lookup(_ context.Context, k execution.Key, version str
 	}, nil
 }
 
-func (*operatorFixture) Check(_ context.Context, _, taskID string, fn execution.FunctionVersion) (execution.Confirmation, error) {
+func (f *operatorFixture) Check(_ context.Context, _, taskID string, fn execution.FunctionVersion) (execution.Confirmation, error) {
+	if f.withdraw.Load() {
+		f.revoked.Store(true)
+	}
+
 	return execution.Confirmation{TaskID: taskID, Ready: true, Digest: fn.Digest, Export: fn.Export, InterfaceVersion: fn.InterfaceVersion, Pool: fn.Pool}, nil
 }
 
@@ -89,6 +96,12 @@ func (f *operatorFixture) source(_ context.Context, k execution.Key) (operator.S
 		return operator.SourceState{}, errors.New(secret)
 	}
 	if state := f.state.Load(); state != nil && k == f.snapshot.Trigger.Key {
+		if refresh := f.afterRead.Swap(nil); refresh != nil {
+			if err := (*refresh)(); err != nil {
+				return operator.SourceState{}, err
+			}
+		}
+
 		return *state, nil
 	}
 
@@ -150,6 +163,9 @@ func (f *operatorFixture) authority(t *testing.T, logger *slog.Logger) *authz.Au
 		}
 		i := q.Variables.I
 		allowed := i["tenantId"] == scopes[token] && i["subjectId"] == accounts[token]
+		if f.revoked.Load() && (i["action"] == "activate-"+trigger || i["action"] == "pause-"+trigger) {
+			allowed = false
+		}
 		if strings.HasPrefix(token, "reader") {
 			allowed = allowed && (strings.HasPrefix(i["action"], "list-") || i["action"] == "history-"+trigger)
 		}
@@ -167,6 +183,32 @@ func (f *operatorFixture) authority(t *testing.T, logger *slog.Logger) *authz.Au
 	require.NoError(t, err)
 
 	return a
+}
+
+func TestOperatorGrantChangesDuringReadiness(t *testing.T) {
+	t.Parallel()
+	for _, op := range []string{"activate", "resume"} {
+		t.Run(op, func(t *testing.T) {
+			t.Parallel()
+			ctx, f := t.Context(), newOperator(t)
+			if op == "activate" {
+				saved, err := f.client.Register(ctx, f.snapshot, 0)
+				require.NoError(t, err)
+				f.withdraw.Store(true)
+				_, err = f.client.Activate(ctx, trigger, saved.Generation, f.snapshot.Trigger.Revision)
+				require.ErrorIs(t, err, sdk.ExecutionError{Status: http.StatusNotFound})
+			} else {
+				paused, err := f.client.Pause(ctx, trigger, f.publish(t, trigger))
+				require.NoError(t, err)
+				f.withdraw.Store(true)
+				_, err = f.client.Resume(ctx, trigger, paused.Generation)
+				require.ErrorIs(t, err, sdk.ExecutionError{Status: http.StatusNotFound})
+			}
+			require.True(t, f.revoked.Load())
+			_, err := f.registry.Active(ctx, f.snapshot.Trigger.Key)
+			require.ErrorIs(t, err, execution.ErrInactive)
+		})
+	}
 }
 
 func newOperator(t *testing.T) *operatorFixture {
@@ -431,6 +473,32 @@ func TestOperatorPages(t *testing.T) {
 	require.Empty(t, foreign.Runs)
 	_, err = other.GetRun(ctx, hiddenRun.ID, 0, 10)
 	require.ErrorIs(t, err, sdk.ExecutionError{Status: 404})
+}
+
+func TestTriggerStatusAcrossSourcePublication(t *testing.T) {
+	t.Parallel()
+	ctx, f := t.Context(), newOperator(t)
+	generation := f.publish(t, trigger)
+	s := f.snapshot
+	f.state.Store(&operator.SourceState{DesiredRevision: s.Trigger.Revision, ActiveRevision: s.Trigger.Revision})
+	refresh := func() error {
+		s.Trigger.Revision++
+		saved, err := f.registry.Save(ctx, s.Trigger.Key, generation, s)
+		if err != nil {
+			return err
+		}
+		if _, err := f.registry.Activate(ctx, s.Trigger.Key, saved.Generation, s.Trigger.Revision); err != nil {
+			return err
+		}
+		f.state.Store(&operator.SourceState{DesiredRevision: s.Trigger.Revision, ActiveRevision: s.Trigger.Revision})
+
+		return nil
+	}
+	f.afterRead.Store(&refresh)
+	st, err := f.client.TriggerStatus(ctx, trigger)
+	require.NoError(t, err)
+	require.Equal(t, f.snapshot.Trigger.Revision+1, st.Registry.ActiveRevision)
+	require.Equal(t, st.Registry.ActiveRevision, st.Upstream.ActiveRevision)
 }
 
 func TestOperatorLifecycle(t *testing.T) {

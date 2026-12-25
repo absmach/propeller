@@ -91,22 +91,33 @@ func (s *service) Status(ctx context.Context, id string) (operations.TriggerStat
 	if err != nil {
 		return response, err
 	}
-	source, err := s.source(ctx, k)
-	if err != nil {
-		return response, err
-	}
-	response.Upstream = source
-	st, err := s.cfg.Registry.Status(ctx, k)
-	if errors.Is(err, execution.ErrNotFound) && source != nil {
-		return response, nil
-	}
-	if err != nil {
-		return operations.TriggerStatus{}, err
-	}
-	st.Failure = safeCode(st.Failure)
-	response.Registry = &st
+	// Source synchronization publishes both records together. Bracket the
+	// source read with registry generations so a refresh cannot mix versions.
+	for range 3 {
+		before, err := s.cfg.Registry.Status(ctx, k)
+		missing := errors.Is(err, execution.ErrNotFound)
+		if err != nil && !missing {
+			return response, err
+		}
+		source, err := s.source(ctx, k)
+		if err != nil {
+			return response, err
+		}
+		st, err := s.cfg.Registry.Status(ctx, k)
+		if missing && errors.Is(err, execution.ErrNotFound) && source != nil {
+			return operations.TriggerStatus{Upstream: source}, nil
+		}
+		if err != nil {
+			return response, err
+		}
+		if !missing && st == before {
+			st.Failure = safeCode(st.Failure)
 
-	return response, nil
+			return operations.TriggerStatus{Upstream: source, Registry: &st}, nil
+		}
+	}
+
+	return response, execution.ErrConflict
 }
 
 func (s *service) Version(ctx context.Context, id, version string) (operations.Version, error) {
@@ -213,6 +224,13 @@ func (s *service) Change(ctx context.Context, id, action string, c operations.Co
 		if source != nil && (action == Activate || source.ActiveRevision <= 0 || source.Failure != "") {
 			return ack, execution.ErrConflict
 		}
+		ctx = execution.WithPublicationCheck(ctx, func(ctx context.Context, key execution.Key) error {
+			if key != k {
+				return execution.ErrUnapproved
+			}
+
+			return s.cfg.Authority.Authorize(ctx, op, key.Tenant, key.TriggerID)
+		})
 	}
 	var st execution.Status
 	if action == Activate {
