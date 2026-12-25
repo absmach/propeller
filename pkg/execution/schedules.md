@@ -77,12 +77,27 @@ does not supply application rights.
 
 ## Time, recovery and edits
 
-Use a five-field minute cron expression from `pkg/cron` and an explicit zone
-such as `UTC` or `America/New_York`. Invalid zones, process-local `Local`,
-inline zone overrides and expressions without a next time in the parser's
-search horizon fail validation. Nonexistent local minutes are skipped.
-Repeated local minutes are separate UTC occurrences. For example, New York
-01:30 on November 1, 2026 occurs at both 05:30Z and 06:30Z.
+Use a five-field minute cron expression from `pkg/cron` and an explicit IANA
+name such as `UTC`, `America/New_York` or `Australia/Lord_Howe`. The scheduler
+rejects machine-relative aliases (`Local`, `localtime`, `posixrules`), filesystem
+paths such as `./localtime`, auxiliary `posix/` and `right/` trees, unknown
+zones and inline zone overrides. The next match must exist within the cron
+parser's search horizon, through the fifth calendar year after the start.
+
+Cron matches the local calendar within each period of constant UTC offset.
+At a transition the search starts again at the first instant under the new
+offset. This preserves weekday and date restrictions through midnight changes
+and handles shifts shorter or longer than one hour. Nonexistent local minutes
+have no occurrence. Repeated minutes have two separate UTC identities. For
+example, 01:45 on Lord Howe Island on April 5, 2026 occurs at both 14:45Z and
+15:15Z on April 4. Deadlines and recovery use whole UTC seconds to preserve
+historical offsets that include seconds.
+
+When a stored deadline becomes due, the scheduler verifies it still matches
+the configured calendar. If time zone data changed and the deadline no longer
+matches, the poll returns `ErrInvalid` for that schedule without accepting or
+advancing it. Align time zone data across Managers, inspect the deadline and
+save an authorized edit with the current generation to recalculate it.
 
 The event ID is `occurrence:<UTC RFC3339>` under the tenant and source binding.
 `event.intendedAt` and the receipt event time are the intended instant.
@@ -96,7 +111,7 @@ revision after an edit.
 
 | Policy | Selection through this poll, including any on-time occurrence |
 | --- | --- |
-| `Skip` | Accept only the current minute. A missed 08:00 run is skipped at 08:05. |
+| `Skip` | Accept the latest occurrence only while it is less than 60 seconds old. A missed 08:00 run is skipped at 08:05. |
 | `CatchUpOnce` | Accept the latest due occurrence, even at 08:05. |
 | `BoundedCatchUp` | Accept the latest `CatchUpLimit` occurrences in chronological order, from 1 through 16. |
 

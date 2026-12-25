@@ -52,7 +52,7 @@ func (s *Scheduler) Save(ctx context.Context, cfg Schedule, expectedGeneration i
 	}
 	now = now.UTC().Truncate(time.Microsecond)
 	next := spec.next(now)
-	if !next.After(now) || !next.Equal(next.Truncate(time.Minute)) {
+	if !next.After(now) {
 		return ScheduleStatus{}, ErrInvalid
 	}
 	if s.auth.AuthorizeSchedule(ctx, ScheduleAccess{Operation: ConfigureSchedule, Schedule: cfg}) != nil {

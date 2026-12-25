@@ -96,7 +96,9 @@ func (s *Scheduler) prepare(ctx context.Context, cfg ScheduleStatus, now time.Ti
 		return scheduleWork{}, err
 	}
 	work := scheduleWork{ScheduleStatus: cfg, now: now, next: spec.next(now), denied: make(map[time.Time]bool)}
-	if !work.next.After(now) || !cfg.NextDue.Equal(cfg.NextDue.Truncate(time.Minute)) || !work.next.Equal(work.next.Truncate(time.Minute)) {
+	// A persisted deadline is also the lower bound of the suffix search.
+	// Fail closed if it no longer matches the calendar, e.g. after a tzdata change.
+	if !work.next.After(now) || !spec.next(cfg.NextDue.Add(-time.Second)).Equal(cfg.NextDue) {
 		return scheduleWork{}, ErrInvalid
 	}
 	work.due, work.gapEnd = spec.selectDue(cfg, now)

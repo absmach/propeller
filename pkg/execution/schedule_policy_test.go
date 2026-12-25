@@ -41,6 +41,11 @@ func TestScheduleRejectInvalid(t *testing.T) {
 	for _, change := range []func(*execution.Schedule){
 		func(s *execution.Schedule) { s.Zone = "Mars/Olympus" },
 		func(s *execution.Schedule) { s.Zone = "Local" },
+		func(s *execution.Schedule) { s.Zone = "localtime" },
+		func(s *execution.Schedule) { s.Zone = "./localtime" },
+		func(s *execution.Schedule) { s.Zone = "posix/localtime" },
+		func(s *execution.Schedule) { s.Zone = "posixrules" },
+		func(s *execution.Schedule) { s.Zone = "right/UTC" },
 		func(s *execution.Schedule) { s.Zone = "" },
 		func(s *execution.Schedule) { s.Cron = "TZ=UTC 0 8 * * *" },
 		func(s *execution.Schedule) { s.Cron = "CRON_TZ=UTC" },
@@ -199,4 +204,55 @@ func TestScheduleLoop(t *testing.T) {
 	})
 	require.ErrorIs(t, err, context.Canceled)
 	require.True(t, called)
+}
+
+func TestScheduleTransitionRestart(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		zone, expr, first, second string
+	}{
+		{"America/Santiago", "0 8 * * 6", "2026-09-05T12:00:00Z", "2026-09-12T11:00:00Z"},
+		{"Australia/Lord_Howe", "0 8 * * *", "2026-04-03T21:00:00Z", "2026-04-04T21:30:00Z"},
+		{"Europe/Paris", "0 8 * * *", "1900-01-01T07:50:39Z", "1900-01-02T07:50:39Z"},
+	} {
+		t.Run(tc.zone, func(t *testing.T) {
+			t.Parallel()
+			db, _, _, cfg := scheduleFixture(t)
+			cfg.Zone, cfg.Cron = tc.zone, tc.expr
+			m := scheduler(t, db, cfg)
+			first, err := time.Parse(time.RFC3339, tc.first)
+			require.NoError(t, err)
+			second, err := time.Parse(time.RFC3339, tc.second)
+			require.NoError(t, err)
+			saved := saveSchedule(t, m, cfg, first.Add(-time.Minute))
+			require.Equal(t, first, saved.NextDue)
+			require.Len(t, tick(t, m, cfg, first).Accepted, 1)
+			restart := scheduler(t, db, cfg)
+			status, err := restart.Status(t.Context(), cfg.Tenant, cfg.ID)
+			require.NoError(t, err)
+			require.Equal(t, second, status.NextDue)
+			require.Zero(t, tick(t, restart, cfg, second.Add(-time.Second)).Selected)
+			batch := tick(t, restart, cfg, second)
+			require.Len(t, batch.Accepted, 1)
+			require.Equal(t, "occurrence:"+tc.second, get(t, store(t, db), batch.Accepted[0]).EventID)
+		})
+	}
+}
+
+func TestScheduleRejectStaleDeadline(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db, _, _, cfg := scheduleFixture(t)
+	cfg.Zone, cfg.Cron = "America/Santiago", "0 8 * * 6"
+	m := scheduler(t, db, cfg)
+	first := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)
+	saveSchedule(t, m, cfg, first)
+	// An older iterator stored Sunday for a Saturday-only schedule.
+	invalid := time.Date(2026, 9, 6, 11, 0, 0, 0, time.UTC)
+	_, err := db.ExecContext(ctx, "UPDATE execution_schedules SET next_due=$1 WHERE tenant=$2 AND schedule_id=$3", invalid, cfg.Tenant, cfg.ID)
+	require.NoError(t, err)
+	batch, err := m.Tick(ctx, cfg.Tenant, 1, invalid)
+	require.ErrorIs(t, err, execution.ErrInvalid)
+	require.Empty(t, batch.Accepted)
+	require.Zero(t, batch.Claimed)
 }
