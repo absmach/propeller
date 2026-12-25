@@ -204,19 +204,7 @@ func (e *Engine) Start(ctx context.Context) error {
 }
 
 func (e *Engine) rulesReady(tenant string) bool {
-	if e.source == nil {
-		return true
-	}
-	done := e.source.InitialRules(tenant)
-	if done == nil {
-		return true
-	}
-	select {
-	case <-done:
-		return true
-	default:
-		return false
-	}
+	return e.source == nil || e.source.RulesReady(tenant)
 }
 
 func (e *Engine) waitForRules(ctx context.Context, tenant string) error {
@@ -280,22 +268,32 @@ func (e *Engine) schedule(ctx context.Context, tenant string) error {
 	return ctx.Err()
 }
 
+func conflictingRoutes(a, b streamsource.Config) bool {
+	// Each group has one cursor. Assign a single epoch to a physical
+	// queue, since changing the epoch also changes every event ID.
+	if a.Queue == b.Queue && ((a.StreamID == b.StreamID && a.Group == b.Group) ||
+		(a.Address == b.Address && a.StreamID != b.StreamID)) {
+		return true
+	}
+
+	return a.Tenant == b.Tenant && a.Binding == b.Binding && a.Channel == b.Channel && a.Subtopic == b.Subtopic
+}
+
 func (e *Engine) addStreams(files, tenants []string) error {
-	routes := make(map[[3]string]bool)
+	routes := make([]streamsource.Config, 0, len(files))
 	for _, file := range files {
 		cfg, err := streamsource.Load(file)
 		if err != nil || cfg.Mode != streamsource.Live || !slices.Contains(tenants, cfg.Tenant) {
+			return ErrConfig
+		}
+		if slices.ContainsFunc(routes, func(prev streamsource.Config) bool { return conflictingRoutes(prev, cfg) }) {
 			return ErrConfig
 		}
 		m, err := streamsource.New(cfg, e.db, e.authority)
 		if err != nil {
 			return ErrConfig
 		}
-		key := [3]string{cfg.StreamID, cfg.Queue, m.Status().Group}
-		if routes[key] {
-			return ErrConfig
-		}
-		routes[key] = true
+		routes = append(routes, cfg)
 		e.streams = append(e.streams, m)
 	}
 

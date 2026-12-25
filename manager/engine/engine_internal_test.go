@@ -12,6 +12,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestConflictingRoutes(t *testing.T) {
+	t.Parallel()
+	a := streamsource.Config{
+		Address: "broker:5671", StreamID: "epoch", Queue: "shared", Group: "north",
+		Tenant: "north", Binding: "readings", Channel: "c", Subtopic: "temperature",
+	}
+	b := a
+	b.Tenant = "south"
+	require.True(t, conflictingRoutes(a, b), "shared cursor")
+	b.Group = "south"
+	require.False(t, conflictingRoutes(a, b), "separate readers of a broad queue")
+	b.StreamID = "another-epoch"
+	require.True(t, conflictingRoutes(a, b), "two epochs for one queue")
+	b.Queue = "mirror"
+	b.Tenant = a.Tenant
+	require.True(t, conflictingRoutes(a, b), "same live route from a mirror")
+	b.Subtopic = "pressure"
+	require.False(t, conflictingRoutes(a, b))
+}
+
 func TestStreamError(t *testing.T) {
 	t.Parallel()
 	status := streamsource.Status{Group: "group-1", Binding: "readings", Tenant: "private"}

@@ -115,10 +115,14 @@ func TestInitialRulesWaitForDefinitiveRead(t *testing.T) {
 	require.NoError(t, err)
 	svc.initial = startupRules(svc.cfg)
 	require.Nil(t, svc.InitialRules("unrelated"))
+	require.True(t, svc.RulesReady("unrelated"))
 	done := svc.InitialRules(m.Tenant)
 	require.NotNil(t, done)
 	offline.Store(true)
 	svc.reconcile(ctx)
+	require.False(t, svc.RulesReady(m.Tenant))
+	cmd := mapping{Key: m.Key, Command: &command{}}
+	require.ErrorIs(t, svc.submit(ctx, cmd, uuid.NewString(), ""), execution.ErrInactive)
 	select {
 	case <-done:
 		t.Fatal("unavailable source released claims")
@@ -126,6 +130,7 @@ func TestInitialRulesWaitForDefinitiveRead(t *testing.T) {
 	}
 	offline.Store(false)
 	svc.reconcile(ctx)
+	require.True(t, svc.RulesReady(m.Tenant))
 	select {
 	case <-done:
 	default:

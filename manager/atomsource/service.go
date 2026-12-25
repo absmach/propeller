@@ -113,6 +113,20 @@ func (s *Service) InitialRules(tenant string) <-chan struct{} {
 	return nil
 }
 
+// RulesReady reports whether this tenant can admit work on startup.
+func (s *Service) RulesReady(tenant string) bool {
+	done := s.InitialRules(tenant)
+	if done == nil {
+		return true
+	}
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Service) observed(ctx context.Context, tenant string) bool {
 	for _, m := range s.cfg.Mappings {
 		if m.Rule == nil || m.Tenant != tenant {
@@ -156,7 +170,7 @@ func (s *Service) reconcile(ctx context.Context) {
 		}
 	}
 	for _, m := range s.cfg.Mappings {
-		if m.Command != nil && ctx.Err() == nil {
+		if m.Command != nil && ctx.Err() == nil && s.RulesReady(m.Tenant) {
 			if err := s.commands(ctx, m); err != nil {
 				s.log.WarnContext(ctx, "Atom snapshot deferred", "reason", reason(err))
 			}

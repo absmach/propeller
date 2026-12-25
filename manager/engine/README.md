@@ -56,6 +56,9 @@ check their status, and add the live streams at the agreed input boundary.
 A new live group that starts earlier can consume inputs with zero matches.
 For shadow comparison use an independent read-only consumer with its own
 position. Manager rejects shadow routes in the live deployment file.
+Configure one live reader per tenant, binding, channel and subtopic. Separate
+routes on a shared queue need distinct groups and the same stream ID. Keep
+that ID consistent across broker aliases and Manager replicas.
 
 4. Set `MANAGER_EXECUTION_FILE` to the file inside the Manager container.
    With the [Compose overlay](../../docker/compose.execution.yaml), a file
@@ -80,7 +83,9 @@ export MANAGER_EXECUTION_FILE=/run/authority/runtime.json
 ## Observe and recover
 
 On startup, a tenant with Atom-managed rules waits for a complete rule
-scan before consuming streams, polling schedules or claiming queued work.
+scan before admitting pending commands, consuming streams, polling schedules
+or claiming queued work. Pending command notifications received during startup
+are recovered by scanning the application's pending records.
 The queue must be reachable and the initial reads must complete. A disabled
 or denied rule stays closed. Temporary outages and expired observations
 defer startup for the affected tenant until a subsequent scan. A tenant
