@@ -1,0 +1,188 @@
+# Manager execution authority
+
+Set `MANAGER_DURABLE_EXECUTION=true`, `MANAGER_STORAGE_TYPE=postgres` and
+`MANAGER_EXECUTION_AUTH_FILE` to a private JSON policy. Manager checks the
+policy and credentials **before** connecting to control MQTT or opening
+storage. A missing policy, bad credential, ambiguous rule, absent checker
+permission or public HTTP bind stops startup. Keep the [execution database](../README.md)
+separate from Atom. This switch starts no source or dispatch loops by itself.
+
+## Private administration
+
+Use a loopback `MANAGER_HTTP_HOST` for a local client or an explicit private
+IP with `MANAGER_HTTP_SERVER_CERT` and `MANAGER_HTTP_SERVER_KEY`. Firewall the
+port to operators. Never publish Manager behind a public application route.
+For Compose, layer [compose.execution.yaml](../../../docker/compose.execution.yaml)
+over `compose.propeller.yaml`. Set `MANAGER_POSTGRES_HOST`, the other database
+settings, and `MANAGER_AUTH_DIR` to an absolute directory outside the source
+and image build context. Keep the credentials readable only by Manager.
+Mount `server.crt`, `server.key`, `policy.json` and the individual token files
+there. The overlay uses a private IP on the control network and publishes
+only to host loopback. Reserve that address or change `MANAGER_PRIVATE_IP`.
+Use a certificate valid for the client address. Check HTTPS `GET /health`
+externally as the distroless image has no wget.
+
+In durable mode only `GET /health` is unauthenticated. Existing task, proplet,
+job, workflow, FL and metrics routes require the `admin` mapping for the
+configured Manager tenant. Without that mapping they stay closed. They
+control one deployment and must never serve as a cross-tenant data API.
+Disabling durable mode restores the ordinary task API and its historical
+proxy assumptions. Restrict that listener before rolling back.
+
+Send one `Authorization: Bearer ...` header. Strip forwarded user, actor,
+tenant and scope headers, including `X-User-ID`. The direct validator rejects
+identity overrides. Atom V2 authenticates the token through
+`GET /auth/introspect`. Both an active entity and a tenant UUID are required.
+Atom rejects expired and revoked tokens. A platform session without a
+tenant cannot select a tenant by parameter. Each synchronous permission
+check uses the original caller's own token for `authzCheck`, preserving
+credential scopes. Legacy plugins receive the resulting entity ID only.
+An empty plugin registry cannot bypass these checks.
+
+## Application policy
+
+The application owns its schema, roles, records and Cedar policies. Map
+each operation and local ID to an **existing** application permission
+record in the same tenant. Do not copy a model, action, principal, record,
+service or URL from a request, event body or component. Use canonical Atom
+UUIDs for tenant and subject IDs including `runAs`. Local trigger, task and
+worker IDs can be names. Unknown mappings deny. Exact template and output
+IDs further qualify each action rule.
+
+| Operation | Local ID | Required permission |
+| --- | --- | --- |
+| `admin` | Manager tenant UUID | Caller may administer the private deployment |
+| `publish` | Function version | Caller may publish this component |
+| `edit`, `activate`, `pause` | Trigger | Separate caller grants for saving, activating or rolling back, and pausing or resuming |
+| `list` | Tenant UUID | Caller may query this tenant, check each row separately |
+| `history`, `retry`, `cancel` | Trigger from stored run | Specific caller grant for this trigger and command |
+| `invoke` | Trigger | Actor may originate this work and the bound principal may run it on the configured task and eligible worker |
+| `apply` | Trigger, template and output | Recheck invocation, then actor, principal and dedicated writer for this destination |
+| `readConfig`, `consume` | Assigned configuration or source binding | Dedicated scoped service grant for each class |
+| `configureSchedule`, `inspectSchedule` | Schedule | Caller grant. Configuration also checks edit and invocation on the bound trigger |
+| `poll` | Tenant UUID | Scoped scheduler may enumerate due work. Each occurrence separately checks its actor, principal and schedule binding |
+
+Give one dedicated service per tenant an **unscoped** Atom API token and
+exactly the role configured as `checkerRole`. On pinned Atom V2 a scoped
+token cannot exercise `Tenant.check_access`. Declare a role such as
+`checker: Role,` on Tenant and permit only this check for it.
+
+```cedar
+permit (principal is ServiceAccount, action == Action::"check_access", resource is Tenant)
+when { principal in resource.checker };
+```
+
+Apply an explicit application migration for a new role on an existing
+schema. Do not grant the checker platform, application or broker rights.
+Manager verifies its sole tenant role via `myTenantRoles` and checks
+`check_access` on the tenant at startup and before on-behalf checks. The
+checker token is never used for an application operation. All other
+services need their own tenant, model, action and where possible record
+scoped tokens. Atom enforces these against the service's current Cedar
+grants. Keep reader, stream consumer, scheduler, runner and each writer
+class on distinct accounts. Issue the writer only the required operations
+on its approved destination models plus the permission check. A setup
+example with synthetic records is in the [live test](../../../tools/ci/test-execution-authority.py).
+
+The following partial policy grants deployment access, config reading
+and execution for one trigger. Replace the example names and UUIDs.
+The application defines the named actions. Use an HTTPS Atom origin with
+a trusted certificate. HTTP is accepted only on numeric loopback for tests.
+
+```json
+{
+  "atomURL": "https://atom.internal",
+  "tenants": [{
+    "id": "11111111-1111-4111-8111-111111111111",
+    "checkerRole": "checker",
+    "checker": {"subject":"22222222-2222-4222-8222-222222222222","tokenFile":"/run/authority/checker"},
+    "services": [
+      {"subject":"33333333-3333-4333-8333-333333333333","tokenFile":"/run/authority/runner"},
+      {"subject":"44444444-4444-4444-8444-444444444444","tokenFile":"/run/authority/reader"},
+      {"subject":"55555555-5555-4555-8555-555555555555","tokenFile":"/run/authority/writer"}
+    ],
+    "rules": [
+      {"op":"admin","id":"11111111-1111-4111-8111-111111111111",
+       "actor":{"model":"Deployment","record":"66666666-6666-4666-8666-666666666666","action":"administer"}},
+      {"op":"readConfig","id":"rule-42","service":"44444444-4444-4444-8444-444444444444",
+       "permission":{"model":"Rule","record":"77777777-7777-4777-8777-777777777777","action":"read"}},
+      {"op":"invoke","id":"rule-42","task":"task-1","workers":["worker-1"],
+       "actor":{"model":"Channel","record":"88888888-8888-4888-8888-888888888888","action":"publish"},
+       "runAs":"33333333-3333-4333-8333-333333333333",
+       "principal":{"model":"Rule","record":"77777777-7777-4777-8777-777777777777","action":"execute"}},
+      {"op":"apply","id":"rule-42","template":"open-incident-v1","output":"alarm-1",
+       "actor":{"model":"Channel","record":"88888888-8888-4888-8888-888888888888","action":"publish"},
+       "runAs":"33333333-3333-4333-8333-333333333333",
+       "principal":{"model":"Rule","record":"77777777-7777-4777-8777-777777777777","action":"execute"},
+       "service":"55555555-5555-4555-8555-555555555555",
+       "permission":{"model":"Rule","record":"77777777-7777-4777-8777-777777777777","action":"emit"}}
+    ]
+  }]
+}
+```
+
+## Adapter contract
+
+* Use `middleware.ExecutionIdentity` on private execution routes. Derive
+  tenant and subject from `authz.Caller(ctx)`. Reject conflicting body or
+  route fields. Check `Authority.Authorize` before touching the registry.
+  A save introducing a component also needs `Publish`. For history use
+  the authenticated tenant for all storage reads, including lookups by
+  UUID. Require `List` before paging, then `AuthorizeRun(ctx, History, run)`
+  on **each** returned row before exposing metadata, counts or cursors.
+  For a command load the same tenant-keyed run and use `Retry` or `Cancel`.
+* Create a separate `Authority.Background(ctx, tenant)` from the Manager
+  loop for each trusted tenant. This context cannot act as an operator.
+  Check `AuthorizeService` before a protected read and `AuthorizeOrigin`
+  for the authenticated source actor on configuration changes. Stream
+  authentication and per-channel broker ACLs still apply independently.
+  Persist the verified actor and approved principal separately. A browser
+  token is never persisted. A resumed check evaluates current subject
+  rights. Token-only restrictions must already pass at synchronous
+  admission. Disable the subject or revoke its Cedar grant to stop
+  previously accepted work.
+* Use `AuthorizeInvocation` for admission and pass `a.AuthorizeDispatch`
+  to [dispatch.New](../dispatch/README.md). The dispatcher verifies the
+  pinned version and worker. Pass the same authority to `NewScheduler`
+  and set `schedule` on that trigger's invoke rule to the exact schedule ID.
+  No system user, worker, scheduler or broker credential supplies `runAs`.
+* Use `AuthorizeAction(ctx, run)` immediately before an effect or a
+  reconciliation read. It returns an opaque `Access`. Construct a fresh
+  `Access.Request(ctx, "/app/write", body)` with a trusted template or use
+  `/app/list` and `/app/get` for reads. Use a bounded client that refuses
+  redirects. Retain no credential or request across attempts. A policy
+  check cannot close a race between checking and sending. Protect strict
+  revision and cancellation prerequisites at the destination transaction.
+* Treat every error as a refusal to proceed. `ErrUnavailable` denotes an
+  indeterminate decision. Retry the check before doing work. Rotate token
+  files by atomic replacement and restart for policy changes. Audit logs
+  record operation and decision with hashed scope identifiers, without
+  bearer tokens, payloads, raw provider responses or private results.
+
+## Control isolation and verification
+
+Keep ordinary Manager, Proxy and Proplet MQTT on the standalone
+[control broker](../../../docker/fluxmq/node1.yaml). Only assigned
+`PropellerChannel` participants may publish or subscribe. Use an independent
+application broker, Atom application, credentials, queues and storage for
+device telemetry. Do not bridge the brokers. Worker execution uses its own
+[pinned mTLS connection](../dispatch/README.md). Unused control AMQP 1.0,
+AMQP 0-9-1 and administrative listeners have explicit empty addresses.
+Omitting the keys can restore wildcard defaults. Neither nginx variant
+forwards AMQP. A separate application stream may use a named mTLS listener
+with a per-service queue ACL. Keep its plain listeners explicitly disabled.
+
+Run the focused Go checks and isolated integration test from the repository
+root. Use PostgreSQL tools, OpenSSL, Python with PyYAML and pika, the
+[Atom and CLI prerequisites](../../../docker/atom/README.md), a matching
+Proton binary and both pinned FluxMQ binaries. Use a temporary directory
+owned by the test user.
+
+```sh
+go test -race ./pkg/execution/authz ./manager/api ./manager/middleware ./cmd/manager
+go build -o build/manager cmd/manager/main.go
+MANAGER_BIN="$PWD/build/manager" CI_CLI="$PWD/build/cli" \
+  ATOM_BIN=/path/to/atom-73bb216c7 PROTON_BIN=/path/to/proton-73bb216c7 \
+  FLUXMQ_BIN=/path/to/fluxmq-v1.0.0 APPLICATION_FLUXMQ_BIN=/path/to/fluxmq-3228fd5b3c \
+  python3 tools/ci/test-execution-authority.py
+```

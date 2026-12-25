@@ -10,7 +10,9 @@ import (
 	"strings"
 
 	"github.com/absmach/propeller/manager"
+	"github.com/absmach/propeller/manager/middleware"
 	"github.com/absmach/propeller/pkg/api"
+	"github.com/absmach/propeller/pkg/execution/authz"
 	"github.com/absmach/propeller/pkg/plugin"
 	"github.com/absmach/propeller/pkg/task"
 	"github.com/go-chi/chi/v5"
@@ -26,6 +28,27 @@ const (
 )
 
 func MakeHandler(svc manager.Service, logger *slog.Logger, instanceID string) http.Handler {
+	return makeHandler(svc, logger, instanceID, authContextMiddleware)
+}
+
+// MakePrivateHandler keeps the legacy task surface behind a deployment-wide
+// admin grant. A missing authority fails closed. Liveness is the only exception.
+func MakePrivateHandler(svc manager.Service, logger *slog.Logger, instanceID, tenant string, authority *authz.Authority) http.Handler {
+	return makeHandler(svc, logger, instanceID, func(next http.Handler) http.Handler {
+		admin := middleware.LegacyAdmin(authority, tenant, next)
+
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == "/health" && r.URL.RawPath == "" {
+				api.HealthHandler("manager", instanceID)(w, r)
+
+				return
+			}
+			admin.ServeHTTP(w, r)
+		})
+	})
+}
+
+func makeHandler(svc manager.Service, logger *slog.Logger, instanceID string, identity func(http.Handler) http.Handler) http.Handler {
 	mux := chi.NewRouter()
 	mux.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -33,7 +56,7 @@ func MakeHandler(svc manager.Service, logger *slog.Logger, instanceID string) ht
 			next.ServeHTTP(w, r)
 		})
 	})
-	mux.Use(authContextMiddleware)
+	mux.Use(identity)
 
 	opts := []kithttp.ServerOption{
 		kithttp.ServerErrorEncoder(api.LoggingErrorEncoder(logger, api.EncodeError)),

@@ -79,9 +79,12 @@ ledger. Run migrations once before serving. Construct the registry with
 ## Durable storage and upgrade
 
 Set `MANAGER_STORAGE_TYPE=postgres` and `MANAGER_DURABLE_EXECUTION=true` on
-the Manager. The flag defaults to false. Memory, SQLite, Badger and unknown
-backends reject the opt-in before opening storage. The flag only enables the
-storage contracts. It starts no source, scheduler, worker or delivery loop.
+the Manager. Configure the [private execution authority](authz/README.md)
+and set `MANAGER_EXECUTION_AUTH_FILE` before enabling durable mode. The flag
+defaults to false. Memory, SQLite, Badger and unknown
+backends reject the opt-in before opening storage. The flag enables the
+storage contracts and protects Manager administration. It starts no source,
+scheduler, worker or delivery loop.
 
 1. Upgrade one Manager first or run `execution.Migrate(ctx, db)` once before
    starting multiple Managers. Use Propeller's own PostgreSQL database
