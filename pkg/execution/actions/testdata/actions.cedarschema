@@ -1,0 +1,16 @@
+entity AppRule in [Tenant] {
+  tenant: Tenant, @revision version: Long, enabled: Bool, threshold: Long
+};
+entity Alarm in [Tenant] {
+  tenant: Tenant, @revision version: Long, @unique businessKey: String,
+  rule: AppRule, observed: Long, reading: Long, actor: String, principal: String, eventId: String
+};
+entity AlarmHistory in [Tenant] {
+  tenant: Tenant, @revision version: Long, @unique businessKey: String, alarm: Alarm, kind: String
+};
+entity PendingDelivery in [Tenant] {
+  tenant: Tenant, @revision version: Long, @unique businessKey: String, alarm: Alarm, approved: Bool
+};
+entity AppState in [Tenant] {
+  tenant: Tenant, @revision version: Long, enabled: Bool, marker: String
+};
