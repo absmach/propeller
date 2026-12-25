@@ -166,9 +166,11 @@ PROXY_REGISTRY_PASSWORD=ghp_xxxxx  # Replace with your GitHub PAT token with rea
 
 **Repeat when**: Services stopped, system restarted, or code changed.
 
-Start a fresh base stack using the [Atom V2 guide](../../docker/atom/README.md).
+On first use, start a fresh base stack using the [Atom V2 guide](../../docker/atom/README.md).
 Stop after the readiness check and export the two operator variables.
-Use the FL inventory below for this example.
+Use the FL inventory below for this example. On restart, retain the same
+database, bootstrap secrets, encryption key, inventory and credential files.
+Start the existing base with `make start-base` and check readiness again.
 
 ## Step 4: Provision Propeller Resources [ONE-TIME]
 
@@ -620,7 +622,10 @@ The script:
 
 **When starting completely fresh** (volumes removed):
 
-- You'll need to repeat all steps, including provisioning (Step 4)
+- Archive `docker/fl.toml` and `docker/fl.toml.d/` together in a private location
+  outside the build context. The provisioning script resumes any existing
+  inventory, which belongs to the old database.
+- Repeat the fresh setup and provision a new inventory in Step 4.
 
 ## Troubleshooting
 

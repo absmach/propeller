@@ -240,20 +240,31 @@ func (s *Session) ActiveKeys(ctx context.Context, entity string) ([]string, erro
 	return ids, nil
 }
 
-// SharedKey recovers a known key by credential ID. An empty ID explicitly
-// requests issuance. These keys are used only as MQTT passwords.
-func (s *Session) SharedKey(ctx context.Context, entity, id string) (SharedKey, error) {
-	var key SharedKey
-	var err error
-	if id == "" {
-		err = s.gql(ctx, "createSharedKey", `mutation($id:ID!){createSharedKey(entityId:$id,input:{description:"Propeller MQTT"}){credentialId key}}`, fields{"id": entity}, &key)
-	} else {
-		err = s.gql(ctx, "revealSharedKey", `mutation($id:ID!,$cid:ID!){revealSharedKey(entityId:$id,credentialId:$cid){credentialId key}}`, fields{"id": entity, "cid": id}, &key)
+// CreateSharedKey supplies a locally generated, journaled MQTT password.
+// Atom allocates an independent credential ID on every create.
+func (s *Session) CreateSharedKey(ctx context.Context, entity, secret string) (SharedKey, error) {
+	if secret == "" {
+		return SharedKey{}, errors.New("missing shared key")
 	}
+	var key SharedKey
+	err := s.gql(ctx, "createSharedKey", `mutation($id:ID!,$key:String!){createSharedKey(entityId:$id,input:{description:"Propeller MQTT",key:$key}){credentialId key}}`, fields{"id": entity, "key": secret}, &key)
 	if err != nil {
 		return SharedKey{}, err
 	}
-	if key.Key == "" || uuid.Validate(key.CredentialID) != nil || (id != "" && key.CredentialID != id) {
+	if key.Key != secret || uuid.Validate(key.CredentialID) != nil {
+		return SharedKey{}, errors.New("invalid shared key response")
+	}
+
+	return key, nil
+}
+
+func (s *Session) RevealSharedKey(ctx context.Context, entity, id string) (SharedKey, error) {
+	var key SharedKey
+	err := s.gql(ctx, "revealSharedKey", `mutation($id:ID!,$cid:ID!){revealSharedKey(entityId:$id,credentialId:$cid){credentialId key}}`, fields{"id": entity, "cid": id}, &key)
+	if err != nil {
+		return SharedKey{}, err
+	}
+	if key.Key == "" || key.CredentialID != id || uuid.Validate(id) != nil {
 		return SharedKey{}, errors.New("invalid shared key response")
 	}
 

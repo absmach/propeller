@@ -3,6 +3,9 @@ package cli
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -41,6 +44,7 @@ type component struct {
 	EntityID     string `toml:"entity_id"`
 	CredentialID string `toml:"credential_id"`
 	Phase        string `toml:"phase"`
+	IssueHash    string `toml:"issue_hash,omitempty"`
 }
 
 func (d *inventory) find(label string) *component {
@@ -103,6 +107,12 @@ func readInventory(file string) (*inventory, error) {
 		if !validLabel.MatchString(c.Label) || seen[c.Label] || seen[c.EntityID] || uuid.Validate(c.EntityID) != nil || !slices.Contains([]string{pending, ready, rotate, revoke, revoked}, c.Phase) || (c.Phase != pending && uuid.Validate(c.CredentialID) != nil) {
 			return nil, errors.New("invalid component inventory")
 		}
+		if c.IssueHash != "" {
+			hash, err := base64.RawURLEncoding.DecodeString(c.IssueHash)
+			if err != nil || len(hash) != sha256.Size || (c.Phase != pending && c.Phase != rotate) {
+				return nil, errors.New("invalid pending key request")
+			}
+		}
 		seen[c.Label], seen[c.EntityID] = true, true
 	}
 
@@ -118,7 +128,7 @@ func (d *inventory) save(path string) error {
 	return writeConfigFile(path, data)
 }
 
-func (d *inventory) syncComponent(ctx context.Context, s *atomsdk.Session, file string, c *component) error {
+func (d *inventory) syncComponent(ctx context.Context, s *atomsdk.Session, file string, c *component, retry bool) error {
 	path := filepath.Join(file+".d", c.Label+".toml")
 	external := "propeller/" + d.Deployment + "/" + c.Label
 	if err := s.EnsureService(ctx, d.TenantID, c.EntityID, c.Name, external, c.Phase == pending); err != nil {
@@ -128,13 +138,17 @@ func (d *inventory) syncComponent(ctx context.Context, s *atomsdk.Session, file 
 	if err != nil {
 		return err
 	}
-	if c.Phase == revoke {
+	if c.Phase == revoke || c.Phase == revoked {
 		if err := d.revokeComponent(ctx, s, c, keys, path); err != nil {
 			return err
 		}
 		c.Phase = revoked
 
 		return nil
+	}
+	key, err := d.obtainKey(ctx, s, file, c, keys, retry)
+	if err != nil {
+		return err
 	}
 	if c.Phase == pending {
 		if err := s.AddTenantMember(ctx, d.TenantID, c.EntityID); err != nil {
@@ -144,26 +158,82 @@ func (d *inventory) syncComponent(ctx context.Context, s *atomsdk.Session, file 
 			return err
 		}
 	}
-	id, err := c.candidate(keys)
-	if err != nil {
-		return err
-	}
-	key, err := s.SharedKey(ctx, c.EntityID, id)
-	if err != nil {
-		return err
-	}
 	if err := d.writeBrokerConfig(path, c, key.Key); err != nil {
 		return err
 	}
-	// After a crash between issue and revoke, candidate finds the same new
-	// key. After revoke, only that key remains. Never mint a third one.
 	if c.Phase == rotate && slices.Contains(keys, c.CredentialID) {
 		if err := s.Revoke(ctx, c.EntityID, c.CredentialID); err != nil {
 			return err
 		}
 	}
+	if c.Phase != ready {
+		if err := verifyActiveKeys(ctx, s, c.EntityID, key.CredentialID); err != nil {
+			return err
+		}
+	}
 	c.CredentialID = key.CredentialID
 	c.Phase = ready
+	c.IssueHash = ""
+
+	return nil
+}
+
+func fingerprint(secret string) string {
+	digest := sha256.Sum256([]byte(secret))
+
+	return base64.RawURLEncoding.EncodeToString(digest[:])
+}
+
+// Atom can issue multiple keys and has no idempotency key for this mutation.
+// Journal a fingerprint before sending. A lost reply permits recovery only
+// of that exact secret. An outstanding request might still be in flight.
+func (d *inventory) obtainKey(ctx context.Context, s *atomsdk.Session, file string, c *component, keys []string, retry bool) (atomsdk.SharedKey, error) {
+	id, err := c.candidate(keys)
+	if err != nil {
+		return atomsdk.SharedKey{}, err
+	}
+	if id != "" {
+		key, err := s.RevealSharedKey(ctx, c.EntityID, id)
+		if err != nil {
+			return atomsdk.SharedKey{}, err
+		}
+		if c.Phase != ready && fingerprint(key.Key) != c.IssueHash {
+			return atomsdk.SharedKey{}, errors.New("unexpected shared key, inspect the dedicated account")
+		}
+
+		return key, nil
+	}
+	if c.IssueHash != "" && !retry {
+		return atomsdk.SharedKey{}, errors.New("key issuance unconfirmed, wait for Atom to finish and see the provisioning recovery guide")
+	}
+	var raw [32]byte
+	rand.Read(raw[:])
+	secret := base64.RawURLEncoding.EncodeToString(raw[:])
+	c.IssueHash = fingerprint(secret)
+	if err := d.save(file); err != nil {
+		return atomsdk.SharedKey{}, err
+	}
+	key, err := s.CreateSharedKey(ctx, c.EntityID, secret)
+	if err != nil {
+		return atomsdk.SharedKey{}, err
+	}
+	if err := verifyActiveKeys(ctx, s, c.EntityID, append(slices.Clone(keys), key.CredentialID)...); err != nil {
+		return atomsdk.SharedKey{}, err
+	}
+
+	return key, nil
+}
+
+func verifyActiveKeys(ctx context.Context, s *atomsdk.Session, entity string, expected ...string) error {
+	actual, err := s.ActiveKeys(ctx, entity)
+	if err != nil {
+		return err
+	}
+	slices.Sort(actual)
+	slices.Sort(expected)
+	if !slices.Equal(actual, expected) {
+		return errors.New("unexpected active shared keys, inspect the dedicated account before resuming")
+	}
 
 	return nil
 }
@@ -187,6 +257,13 @@ func (c component) candidate(keys []string) (string, error) {
 		candidate = id
 	}
 
+	if candidate != "" && c.IssueHash == "" {
+		return "", errors.New("unexpected active credential without an outstanding key request")
+	}
+	if c.Phase == rotate && candidate == "" && !slices.Contains(keys, c.CredentialID) {
+		return "", errors.New("previous shared key disappeared during rotation")
+	}
+
 	return candidate, nil
 }
 
@@ -203,7 +280,7 @@ func (d *inventory) revokeComponent(ctx context.Context, s *atomsdk.Session, c *
 		return err
 	}
 
-	return nil
+	return verifyActiveKeys(ctx, s, c.EntityID)
 }
 
 func (d *inventory) writeBrokerConfig(path string, c *component, key string) error {

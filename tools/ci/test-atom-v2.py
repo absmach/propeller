@@ -1,6 +1,7 @@
 """Isolated integration test. Requires ATOM_BIN, FLUXMQ_BIN, PostgreSQL and build/cli."""
 
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -115,11 +116,12 @@ def test(work, http, mqtt, secret, db):
     url = f"http://127.0.0.1:{http}"
     env = {"PROPELLER_ATOM_IDENTIFIER": "admin", "PROPELLER_ATOM_SECRET": secret}
 
-    def provision(*args):
+    def provision(*args, refused=False):
         result = subprocess.run([os.getenv("CI_CLI", CLI), "-a", url, "provision",
                                  "-f", inventory, *args], env=env, capture_output=True,
                                 text=True, timeout=90)
-        assert result.returncode == 0, f"provision {args} failed"
+        assert (result.returncode != 0) == refused, f"unexpected outcome for provision {args}"
+        assert secret not in result.stdout + result.stderr
         for file in directory.glob("*.toml"):
             info = tomllib.loads(file.read_text())
             assert len(info) == 1 and file.stat().st_mode & 0o777 == 0o600
@@ -147,7 +149,14 @@ def test(work, http, mqtt, secret, db):
     assert count("propeller_channel") == 1 and count("propeller_channel_participants") == 4
     # Rewind the journal to simulate loss of the appCreate and key replies.
     lost = before.replace(state["channel_id"], "").replace(state["components"][-1]["credential_id"], "")
-    inventory.write_text('phase = "pending"'.join(lost.rsplit('phase = "ready"', 1)))
+
+    def interrupted(text, phase, password):
+        digest = hashlib.sha256(password.encode()).digest()
+        fingerprint = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+        intent = f'phase = "{phase}"\n  issue_hash = "{fingerprint}"'
+        return intent.join(text.rsplit('phase = "ready"', 1))
+
+    inventory.write_text(interrupted(lost, "pending", accounts["proplet-2"]["api_key"]))
     (directory / "proplet-2.toml").unlink()
     provision()
     provision("add-proxy")
@@ -176,14 +185,47 @@ def test(work, http, mqtt, secret, db):
     check(work, mqtt, accounts["proxy"], allowed=False)
     print("PASS valid but unassigned service denied publish and subscribe")
 
-    provision("rotate", "proplet-2")
+    # An unrelated key must never be adopted, even by a resumed rotation.
+    worker = accounts["proplet-2"]["entity_id"]
+
+    def extra_key():
+        create = 'mutation($id:ID!){createSharedKey(entityId:$id,input:{description:"other"}){credentialId}}'
+        data = post("/graphql", {"query": create, "variables": {"id": worker}}, token)
+        return data["data"]["createSharedKey"]["credentialId"]
+
+    def remove_extra(key_id):
+        revoke = 'mutation($id:ID!,$cid:ID!){revokeCredential(entityId:$id,credentialId:$cid)}'
+        data = post("/graphql", {"query": revoke, "variables": {"id": worker, "cid": key_id}}, token)
+        assert data["data"]["revokeCredential"]
+
+    other = extra_key()
+    provision("rotate", "proplet-2", refused=True)
+    assert inventory.read_text() == before
+    inventory.write_text(interrupted(before, "rotate", secrets.token_urlsafe(32)))
+    provision(refused=True)
+    assert credentials("proplet-2") == accounts["proplet-2"]
+    remove_extra(other)
+    # A still-unconfirmed create must not automatically mint another key.
+    provision(refused=True)
+    provision("--retry-issuance", "proplet-2")
     current = credentials("proplet-2")
+    # Rewind after revoking the old credential but before saving ready.
+    inventory.write_text(interrupted(before, "rotate", current["api_key"]))
+    provision("rotate", "proplet-2")
+    assert credentials("proplet-2") == current
     assert current["api_key"] != accounts["proplet-2"]["api_key"]
     check(work, mqtt, accounts["proplet-2"], revoked=True)
     check(work, mqtt, current)
+    other = extra_key()
+    provision("revoke", "proplet-2", refused=True)
+    assert tomllib.loads(inventory.read_text())["components"][-1]["phase"] == "revoke"
+    assert count("propeller_channel_participants") == 2
+    provision("revoke", "proplet-2", refused=True)
+    remove_extra(other)
     provision("revoke", "proplet-2")
     provision("revoke", "proplet-2")
     provision()
+    print("PASS unexpected credential, interrupted issuance and revocation drift")
     assert not (directory / "proplet-2.toml").exists()
     check(work, mqtt, current, revoked=True)
     assert count("propeller_channel_participants") == 2
@@ -218,6 +260,8 @@ def main(work):
                    stderr=subprocess.DEVNULL)
     app = ROOT / "docker/atom"
     atom_env = dict(env, ADMIN_SECRET=secret, ATOM_APP_DIR=str(app), ATOM_APP_STRICT="true",
+                    # This isolated fixture exercises many complete operator sessions in a minute.
+                    ATOM_HTTP_RATE_LIMIT_GRAPHQL="1000", ATOM_HTTP_RATE_LIMIT_AUTH_ROUTES="100",
                     ATOM_APP_WITHOUT="files", ATOM_BOOTSTRAP_FILE=str(app / "atom-bootstrap.yaml"),
                     ATOM_KEY_ENCRYPTION_KEY=base64.b64encode(os.urandom(32)).decode(),
                     DATABASE_URL=f"postgres://propeller:{db['PGPASSWORD']}@127.0.0.1:{pg}/postgres",

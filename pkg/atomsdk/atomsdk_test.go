@@ -11,6 +11,7 @@ import (
 
 	"github.com/absmach/propeller/pkg/atomsdk"
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,7 +34,7 @@ func TestRedactedFailures(t *testing.T) {
 			s, err := atomsdk.New(atomsdk.Config{AtomURL: server.URL}).Login(t.Context(), "admin", secret)
 			if status == http.StatusOK {
 				require.NoError(t, err)
-				_, err = s.SharedKey(t.Context(), "account", "")
+				_, err = s.CreateSharedKey(t.Context(), "account", secret)
 			}
 			require.Error(t, err)
 			require.NotContains(t, err.Error(), secret)
@@ -90,6 +91,8 @@ func TestAtomContracts(t *testing.T) {
 		case strings.Contains(q.Query, "addTenantMember("):
 			fmt.Fprint(w, `{"data":{"addTenantMember":true}}`)
 		case strings.Contains(q.Query, "createSharedKey("):
+			assert.Equal(t, "mqtt", q.Variables["key"])
+			assert.Contains(t, q.Query, "key:$key")
 			fmt.Fprintf(w, `{"data":{"createSharedKey":{"credentialId":%q,"key":"mqtt"}}}`, credential)
 		case strings.Contains(q.Query, "revokeCredential("):
 			if q.Variables["cid"] != credential || q.Variables["id"] != entity {
@@ -114,7 +117,7 @@ func TestAtomContracts(t *testing.T) {
 	id, err := s.EnsureChannel(ctx, tenant, "deployment", "control", "")
 	require.NoError(t, err)
 	require.Equal(t, channel, id)
-	key, err := s.SharedKey(ctx, entity, "")
+	key, err := s.CreateSharedKey(ctx, entity, "mqtt")
 	require.NoError(t, err)
 	require.Equal(t, credential, key.CredentialID)
 	require.NoError(t, s.Revoke(ctx, entity, key.CredentialID))

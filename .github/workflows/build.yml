@@ -164,7 +164,7 @@ jobs:
             make install
             ```
 
-            2. Start the base services (Atom, FluxMQ, Nginx). TLS certificates are generated automatically:
+            2. Before the **first** start, follow the [Atom V2 guide](https://github.com/absmach/propeller/blob/${{ github.ref_name }}/docker/atom/README.md) to set private bootstrap secrets in a fresh environment. Preserve those secrets on restart. TLS certificates are generated automatically.
 
             ```bash
             export PROPELLER_UID="$(id -u)" PROPELLER_GID="$(id -g)"

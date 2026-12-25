@@ -37,6 +37,7 @@ type provisionOptions struct {
 	withCoordinator bool
 	total           int
 	tenantID        string
+	retryIssuance   string
 }
 
 func NewProvisionCmd() *cobra.Command {
@@ -51,6 +52,7 @@ The inventory is for the operator. Mount only one file from <inventory>.d per se
 	cmd.PersistentFlags().StringVarP(&opts.file, "file-name", "f", "config.toml", "Operator inventory")
 	cmd.Flags().BoolVar(&opts.withoutProxy, "without-proxy", false, "Provision the Proxy later with add-proxy")
 	cmd.Flags().BoolVar(&opts.withCoordinator, "with-coordinator", false, "Include a dedicated FL demo coordinator account")
+	cmd.Flags().StringVar(&opts.retryIssuance, "retry-issuance", "", "Retry one slot after verifying its outstanding Atom request failed without issuing a key")
 	cmd.Flags().StringVar(&opts.tenantID, "tenant-id", "", "Use this existing Atom tenant UUID")
 	cmd.AddCommand(opts.addProplets(), opts.addProxy())
 	for _, action := range []string{rotate, revoke} {
@@ -120,7 +122,7 @@ func (o *provisionOptions) run(cmd *cobra.Command, args []string) error {
 	if err := d.save(o.file); err != nil {
 		return err
 	}
-	if err := d.apply(cmd.Context(), session, o.file, cmd.Name(), args); err != nil {
+	if err := d.apply(cmd.Context(), session, o.file, cmd.Name(), args, o.retryIssuance); err != nil {
 		return err
 	}
 	logSuccessCmd(*cmd, "Atom V2 inventory updated. Recreate affected services to reload their MQTT credentials.")
@@ -174,6 +176,12 @@ func (o *provisionOptions) plan(d *inventory, command string, args []string) err
 	}
 	switch command {
 	case provision:
+		if o.retryIssuance != "" {
+			c := d.find(o.retryIssuance)
+			if c == nil || c.IssueHash == "" {
+				return errors.New("slot has no outstanding key request")
+			}
+		}
 		if o.tenantID != "" && o.tenantID != d.TenantID {
 			return errors.New("inventory belongs to a different tenant")
 		}
@@ -201,7 +209,7 @@ func (o *provisionOptions) plan(d *inventory, command string, args []string) err
 	return nil
 }
 
-func (d *inventory) apply(ctx context.Context, s *atomsdk.Session, file, command string, args []string) error {
+func (d *inventory) apply(ctx context.Context, s *atomsdk.Session, file, command string, args []string, retryIssuance string) error {
 	create := d.ChannelID == "" && d.TenantName != ""
 	if err := s.EnsureTenant(ctx, d.TenantID, d.TenantName, create); err != nil {
 		return err
@@ -224,10 +232,10 @@ func (d *inventory) apply(ctx context.Context, s *atomsdk.Session, file, command
 		if command != provision && c.Phase == ready {
 			continue
 		}
-		if c.Phase == revoked {
+		if c.Phase == revoked && command != revoke {
 			continue
 		}
-		if err := d.syncComponent(ctx, s, file, c); err != nil {
+		if err := d.syncComponent(ctx, s, file, c, retryIssuance == c.Label); err != nil {
 			return fmt.Errorf("%s: %w", c.Label, err)
 		}
 		if err := d.save(file); err != nil {

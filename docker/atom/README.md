@@ -143,10 +143,26 @@ worker number with `add-proplets --total N`, counting retired slots too.
 If interrupted, rerun `provision` with the **same inventory, endpoint and
 database**. The CLI locks the directory, journals IDs before mutations and
 looks up the channel by its tenant and unique deployment ID. It checks for
-existing membership and recovers an issued key through `revealSharedKey`.
-Dedicated service accounts must have no unrelated credentials. Ambiguous
-keys, changed identities and missing committed records require operator
-inspection. Repeating a completed `rotate` starts a new rotation. Repeating
+existing membership. Before asking Atom to store a random MQTT key, the CLI
+saves only its SHA-256 fingerprint in the inventory. After a lost reply it
+compares the key returned by `revealSharedKey` with that fingerprint. It
+checks the active key set after issue and again after rotation or revocation.
+A replacement from a different request cannot complete this rotation.
+
+If issuance is unconfirmed, wait for the outstanding request to finish and
+rerun `provision`. Atom assigns a new ID on every create. The CLI will not
+issue a second key automatically. Only after verifying in Atom that the
+previous request ended without creating a key, run
+`./build/cli provision --retry-issuance proplet-1 -f docker/config.toml`,
+substituting the affected slot. After rate limiting, wait for the window to
+reset before retrying.
+
+Dedicated service accounts must have no unrelated credentials. Investigate
+any unexpected key before removing it through Atom. Revocation removes the
+channel assignment and local file but stays pending if another active key
+remains. After reconciling the dedicated account, repeat the command. Changed
+identities and missing committed records also require operator inspection.
+ Repeating a completed `rotate` starts a new rotation. Repeating
 `add-proxy`, `add-proplets --total N` or `revoke` is safe. If the inventory
 is missing, restore the matching backup before resuming. Do not delete it
 to bypass an error. A legacy combined TOML file is rejected.
