@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
@@ -101,7 +102,7 @@ func (ps *pubsub) Publish(ctx context.Context, topic string, msg any) error {
 
 	data, err := json.Marshal(msg)
 	if err != nil {
-		return err
+		return errors.Join(ErrNotSubmitted, err)
 	}
 
 	ctx, cancel := context.WithTimeoutCause(ctx, ps.timeout, errPublishTimeout)
@@ -212,22 +213,32 @@ func (ps *pubsub) Disconnect(ctx context.Context) error {
 // parameter. Acquire capacity before spawning and retain it until Paho returns,
 // even when the caller stops waiting. ACK waits do not occupy enqueue slots.
 func (ps *pubsub) enqueue(ctx context.Context, topic string, data []byte) (mqtt.Token, error) {
+	if ctx.Err() != nil {
+		return nil, errors.Join(ErrNotSubmitted, publishCancellation(ctx))
+	}
 	ps.enqueueOnce.Do(func() { ps.enqueueSlots = make(chan struct{}, maxConcurrentEnqueues) })
 	select {
 	case <-ctx.Done():
 		return nil, errors.Join(ErrNotSubmitted, publishCancellation(ctx))
 	case ps.enqueueSlots <- struct{}{}:
 	}
+	// Cancellation and the publisher compete for a single decision. If
+	// cancellation wins, even a late goroutine cannot submit the packet.
+	var claimed atomic.Bool
 	result := make(chan mqtt.Token, 1)
 	go func() {
 		defer func() { <-ps.enqueueSlots }()
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && !claimed.Swap(true) {
 			result <- ps.client.Publish(topic, ps.qos, false, data)
 		}
 	}()
 
 	select {
 	case <-ctx.Done():
+		if !claimed.Swap(true) {
+			return nil, errors.Join(ErrNotSubmitted, publishCancellation(ctx))
+		}
+
 		return nil, publishCancellation(ctx)
 	case token := <-result:
 		return token, nil

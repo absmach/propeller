@@ -78,6 +78,35 @@ func TestPublishDeadline(t *testing.T) {
 	})
 }
 
+type slowMessage struct{}
+
+func (slowMessage) MarshalJSON() ([]byte, error) {
+	time.Sleep(2 * time.Millisecond)
+
+	return []byte("true"), nil
+}
+
+func TestPublishDeadlineDuringEncoding(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		client := publishClient{enqueue: func() paho.Token {
+			calls.Add(1)
+
+			return &publishToken{done: make(chan struct{})}
+		}}
+		ps := &pubsub{client: client, qos: 1, timeout: time.Second}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancel()
+		err := ps.Publish(ctx, "test", slowMessage{})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, err, ErrNotSubmitted)
+		require.ErrorIs(t, ps.Publish(t.Context(), "test", make(chan int)), ErrNotSubmitted)
+		synctest.Wait()
+		require.Zero(t, calls.Load())
+	})
+}
+
 func TestPublishCancellation(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
