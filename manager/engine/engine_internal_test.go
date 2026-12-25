@@ -1,14 +1,28 @@
 package engine
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/absmach/propeller/manager/streamsource"
 	"github.com/absmach/propeller/pkg/execution"
 	"github.com/stretchr/testify/require"
 )
+
+func TestStreamError(t *testing.T) {
+	t.Parallel()
+	status := streamsource.Status{Group: "group-1", Binding: "readings", Tenant: "private"}
+	err := streamError(status, errors.Join(errors.New("private"), &streamsource.GapError{Expected: 42, Received: 51}))
+	require.ErrorIs(t, err, streamsource.ErrGap)
+	for _, value := range []string{"group-1", "readings", "expected offset 42", "received 51"} {
+		require.ErrorContains(t, err, value)
+	}
+	require.NotContains(t, err.Error(), "private")
+	require.NotContains(t, streamError(status, errors.New("private")).Error(), "private")
+}
 
 func TestRuntimeConfig(t *testing.T) {
 	t.Parallel()

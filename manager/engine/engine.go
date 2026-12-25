@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -108,7 +109,7 @@ func Load(ctx context.Context, path string, db *sql.DB, store execution.Store, a
 		}
 	}
 	e.executor, err = actions.Load(c.Actions, store, e.runner.Registry(), e.runner.Catalog(), authority, extra...)
-	if err != nil {
+	if err != nil || e.runner.CheckApprovals(ctx, e.executor.CheckApproval) != nil {
 		return nil, ErrConfig
 	}
 	if c.Atom != "" {
@@ -173,26 +174,69 @@ func (e *Engine) Start(ctx context.Context) error {
 	}
 	for _, m := range e.streams {
 		group.Go(func() error {
+			status := m.Status()
+			if err := e.waitForRules(ctx, status.Tenant); err != nil {
+				return err
+			}
 			err := m.Start(ctx)
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if errors.Is(err, streamsource.ErrGap) {
-				return streamsource.ErrGap
-			}
 
-			return errors.New("application stream stopped")
+			return streamError(status, err)
 		})
 	}
 	for _, tenant := range e.schedules {
-		group.Go(func() error { return e.schedule(ctx, tenant) })
+		group.Go(func() error {
+			if err := e.waitForRules(ctx, tenant); err != nil {
+				return err
+			}
+
+			return e.schedule(ctx, tenant)
+		})
 	}
 	for _, tenant := range e.runner.Tenants() {
 		group.Go(func() error { return e.recover(ctx, tenant) })
 	}
-	group.Go(func() error { return e.runner.Start(ctx) })
+	group.Go(func() error { return e.runner.StartWhenReady(ctx, e.rulesReady) })
 
 	return group.Wait()
+}
+
+func (e *Engine) rulesReady(tenant string) bool {
+	if e.source == nil {
+		return true
+	}
+	done := e.source.InitialRules(tenant)
+	if done == nil {
+		return true
+	}
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Engine) waitForRules(ctx context.Context, tenant string) error {
+	if e.rulesReady(tenant) {
+		return nil
+	}
+	select {
+	case <-e.source.InitialRules(tenant):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func streamError(status streamsource.Status, err error) error {
+	if gap, ok := errors.AsType[*streamsource.GapError](err); ok {
+		return fmt.Errorf("application stream group %q binding %q: %w", status.Group, status.Binding, gap)
+	}
+
+	return errors.New("application stream stopped")
 }
 
 func (e *Engine) recover(ctx context.Context, tenant string) error {

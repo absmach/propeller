@@ -73,6 +73,7 @@ type Registry interface {
 }
 
 type Service struct {
+	initial  map[string]*initialRules
 	cfg      config
 	db       *sql.DB
 	registry Registry
@@ -196,7 +197,7 @@ func Load(path string, db *sql.DB, registry Registry, a *authz.Authority, logger
 		return nil, err
 	}
 
-	return &Service{cfg: c, db: db, registry: registry, auth: a, log: logger, http: &http.Client{
+	return &Service{initial: startupRules(c), cfg: c, db: db, registry: registry, auth: a, log: logger, http: &http.Client{
 		Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil
 }

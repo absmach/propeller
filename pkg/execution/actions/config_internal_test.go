@@ -13,6 +13,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDeploymentBindings(t *testing.T) {
+	t.Parallel()
+	index, err := decode(readFile(t, "testdata/templates.json"), nil)
+	require.NoError(t, err)
+	e := &Executor{templates: index}
+	for k, tpl := range index {
+		a := execution.Approval{
+			Key: k.Key, Actions: []execution.Action{k.Action}, RunAs: tpl.RunAs,
+			Function: execution.FunctionVersion{Result: execution.Bool, Inputs: []execution.Parameter{{Name: "reading"}}},
+		}
+		require.NoError(t, e.CheckApproval(a))
+		a.Function.Inputs[0].Secret = true
+		require.ErrorIs(t, e.CheckApproval(a), ErrConfig)
+		a.Function.Inputs = nil
+		require.ErrorIs(t, e.CheckApproval(a), ErrConfig)
+		a.Function.Inputs = []execution.Parameter{{Name: "reading"}}
+		a.RunAs = uuid.NewString()
+		require.ErrorIs(t, e.CheckApproval(a), ErrConfig)
+		a.RunAs = tpl.RunAs
+		a.Actions[0].ActionTemplate = "unconfigured-v2"
+		require.ErrorIs(t, e.CheckApproval(a), ErrConfig)
+	}
+}
+
 func TestDeployment(t *testing.T) {
 	t.Parallel()
 	raw := readFile(t, "testdata/templates.json")

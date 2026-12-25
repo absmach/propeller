@@ -21,6 +21,7 @@ type Runner struct {
 	registry   Registry
 	dispatcher *dispatch.Dispatcher
 	apply      func(context.Context, execution.Claim) error
+	ready      func(string) bool
 
 	tenants     []string
 	reapLimits  map[string]int
@@ -72,6 +73,22 @@ func (r *Runner) Registry() Registry               { return r.registry }
 func (r *Runner) Dispatcher() *dispatch.Dispatcher { return r.dispatcher }
 func (r *Runner) Tenants() []string                { return slices.Clone(r.tenants) }
 
+// CheckApprovals verifies each deployed version against other startup
+// configuration without exposing mutable entries in the live catalog.
+func (r *Runner) CheckApprovals(ctx context.Context, check func(execution.Approval) error) error {
+	for key := range r.catalog {
+		a, err := r.catalog.Lookup(ctx, key.Key, key.version)
+		if err != nil {
+			return err
+		}
+		if err := check(a); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // Failures counts polling and processor errors without exposing payloads or
 // guessing whether an effect committed. The store has the durable outcomes.
 func (r *Runner) Failures() uint64 { return r.failures.Load() }
@@ -79,9 +96,16 @@ func (r *Runner) Failures() uint64 { return r.failures.Load() }
 // Start runs once, immediately and then on each tick. Canceling ctx stops
 // acquisition, cancels in-flight calls and waits for them before returning.
 func (r *Runner) Start(ctx context.Context) error {
+	return r.StartWhenReady(ctx, nil)
+}
+
+// StartWhenReady skips claims for tenants awaiting their first configuration
+// refresh. The predicate must not block other tenants or lease recovery.
+func (r *Runner) StartWhenReady(ctx context.Context, ready func(string) bool) error {
 	if !r.started.CompareAndSwap(false, true) {
 		return execution.ErrStopped
 	}
+	r.ready = ready
 	ticker := time.NewTicker(r.poll)
 	defer ticker.Stop()
 	var active sync.WaitGroup
@@ -152,6 +176,9 @@ func (r *Runner) pollClaims(ctx context.Context, next int, slots chan struct{}, 
 }
 
 func (r *Runner) claim(ctx context.Context, tenantID string, limit int) ([]execution.Claim, error) {
+	if r.ready != nil && !r.ready(tenantID) {
+		return nil, nil
+	}
 	query, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	claims, err := r.store.Claim(query, tenantID, limit, r.lease)

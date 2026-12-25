@@ -49,6 +49,22 @@ func (q *queue) Claim(_ context.Context, tenantID string, limit int, ttl time.Du
 	return []execution.Claim{c}, nil
 }
 
+func TestClaimWaitsOnlyForAffectedTenant(t *testing.T) {
+	t.Parallel()
+	q := &queue{}
+	r := Runner{store: q, lease: time.Minute, ready: func(tenant string) bool { return tenant != "recovering" }}
+	_, err := r.claim(t.Context(), "recovering", 1)
+	require.NoError(t, err)
+	require.Empty(t, q.claimed)
+	_, err = r.claim(t.Context(), "other", 1)
+	require.NoError(t, err)
+	require.Equal(t, []string{"other"}, q.claimed)
+	r.ready = func(string) bool { return true }
+	_, err = r.claim(t.Context(), "recovering", 1)
+	require.NoError(t, err)
+	require.Equal(t, []string{"other", "recovering"}, q.claimed)
+}
+
 func TestFairnessAndShutdown(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

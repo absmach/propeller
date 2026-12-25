@@ -135,8 +135,20 @@ func (c Config) record(ctx context.Context, tx *sql.Tx, e *event) (bool, error) 
 	return false, err
 }
 
+// GapError contains only numeric offsets, safe for operator diagnostics.
+type GapError struct {
+	Expected int64
+	Received int64
+}
+
+func (g *GapError) Unwrap() error { return ErrGap }
+
+func (g *GapError) Error() string {
+	return fmt.Sprintf("%s: expected offset %d, received %d. Restore missing records before resuming", ErrGap, g.Expected, g.Received)
+}
+
 func gap(want, got int64) error {
-	return fmt.Errorf("%w: expected offset %d, received %d. Restore missing records before resuming", ErrGap, want, got)
+	return &GapError{Expected: want, Received: got}
 }
 
 func (m *Manager) commit(ctx context.Context, e *event) (next int64, duplicate bool, err error) {

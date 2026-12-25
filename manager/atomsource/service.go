@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/absmach/propeller/pkg/execution"
@@ -86,14 +87,72 @@ func (s *Service) handle(ctx context.Context, d amqp.Delivery) error {
 	return err
 }
 
+type initialRules struct {
+	done chan struct{}
+	once sync.Once
+}
+
+func startupRules(c config) map[string]*initialRules {
+	gates := make(map[string]*initialRules)
+	for _, m := range c.Mappings {
+		if m.Rule != nil && gates[m.Tenant] == nil {
+			gates[m.Tenant] = &initialRules{done: make(chan struct{})}
+		}
+	}
+
+	return gates
+}
+
+// InitialRules closes after the first complete observation of the tenant's
+// rules. A nil channel means this tenant has no managed rules to wait for.
+func (s *Service) InitialRules(tenant string) <-chan struct{} {
+	if gate := s.initial[tenant]; gate != nil {
+		return gate.done
+	}
+
+	return nil
+}
+
+func (s *Service) observed(ctx context.Context, tenant string) bool {
+	for _, m := range s.cfg.Mappings {
+		if m.Rule == nil || m.Tenant != tenant {
+			continue
+		}
+		st, err := Status(ctx, s.db, m.Key)
+		if err != nil {
+			return false
+		}
+		// A disabled or denied rule is a completed negative observation.
+		// An unavailable checker or worker is not a decision on the rule.
+		switch st.Failure {
+		case "expired", "unavailable", changed, "not_ready":
+			return false
+		}
+	}
+
+	return true
+}
+
 func (s *Service) reconcile(ctx context.Context) {
 	// Configuration uses point reads of an explicitly bounded set. Never
 	// infer deletion from a partial list. Paginate pending commands separately.
+	deferred := make(map[string]bool)
 	for _, m := range s.cfg.Mappings {
 		if m.Rule != nil && ctx.Err() == nil {
 			if err := s.refresh(ctx, m, ""); err != nil {
+				deferred[m.Tenant] = true
 				s.log.WarnContext(ctx, "Atom refresh deferred")
 			}
+		}
+	}
+	for tenant, gate := range s.initial {
+		select {
+		case <-gate.done:
+			continue
+		default:
+		}
+		if !deferred[tenant] && ctx.Err() == nil && s.observed(ctx, tenant) {
+			gate.once.Do(func() { close(gate.done) })
 		}
 	}
 	for _, m := range s.cfg.Mappings {

@@ -27,7 +27,10 @@ Validate the tenant set first. Call Reserve synchronously before opening
 operator routes or starting work. It reserves rule keys in PostgreSQL without
 a broker connection. A failed reservation can be retried. Start repeats
 Reserve safely, then blocks until cancellation and returns the context error.
-Run Start under supervision.
+Run Start under supervision. Before admitting inputs, polling schedules
+or claiming existing work, wait for the tenant's `InitialRules(tenant)`
+channel to close or the process context to end. A nil channel indicates
+that the tenant uses no managed rules and can start immediately.
 The scoped registry must implement Active and PrepareAtom. Check the tenant
 on both, including the supplied snapshot key, before delegating to
 PostgresRegistry. The returned installation function runs in the source's
@@ -163,7 +166,7 @@ Command deduplication and run creation share a transaction. Retain event
 markers and command keys independently of payload retention and budget
 for their growth.
 
-For #334 prefilter the index on `lifecycle='active' AND (atom_until IS NULL OR atom_until
+Stream consumers prefilter the index on `lifecycle='active' AND (atom_until IS NULL OR atom_until
 > statement_timestamp())`. Revalidate selections through ActiveInTx and
 AcceptInTx. Publication, disablement and recovery change the public
 generation. Expiry itself uses database time. Check it even with a cached
@@ -181,7 +184,7 @@ lets the last lease expire at its original deadline. The
 interval is 1–3600 seconds. Pause before removing mappings or downgrading
 and stop older Managers that cannot enforce migration 004.
 
-For #336 authorize the tenant and trigger first. Call
+For operator reads, authorize the tenant and trigger first. Call
 `atomsource.Status(ctx, db, key)`. Only execution.ErrNotFound indicates
 an unmanaged key. Fail closed on other lookup errors. DesiredRevision
 is the upstream high-water mark. ActiveRevision is zero during quarantine,
@@ -211,4 +214,5 @@ The [fixture](../../tools/ci/test-atom-source.py) creates private temporary
 databases and a disposable broker. It runs two service instances with
 synthetic catalog and readiness implementations. It exercises publication,
 replay, deletion, missed notifications, pagination and credential rotation.
-Real worker invocation and central startup belong to #337.
+Use the [Manager execution file](../engine/README.md) to run the service
+with a real worker.

@@ -89,6 +89,54 @@ func testSource(t *testing.T, snap execution.Snapshot, denied *atomic.Value, app
 	return &Service{db: db, registry: reg, auth: authority, log: logger, http: server.Client(), cfg: config{Interval: 30}}
 }
 
+func TestInitialRulesWaitForDefinitiveRead(t *testing.T) {
+	t.Parallel()
+	ctx, snap := t.Context(), example(t)
+	snap.Trigger.RunAs = uuid.NewString()
+	m := mapping{
+		Key: snap.Trigger.Key, Model: "Setting", Binding: "settings", Actor: "owner",
+		Rule: &rule{ID: uuid.NewString(), Revision: "version", Enabled: "enabled", snapshot: snap},
+	}
+	var offline atomic.Bool
+	var denied atomic.Value
+	row := object{"id": m.Rule.ID, "version": 7, "owner": uuid.NewString(), "enabled": true}
+	svc := testSource(t, snap, &denied, func(w http.ResponseWriter, _ *http.Request) {
+		if offline.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+
+			return
+		}
+		_ = json.NewEncoder(w).Encode(row)
+	}, ready{})
+	svc.cfg.Mappings = []mapping{m}
+	require.NoError(t, svc.Reserve(ctx))
+	require.NoError(t, svc.refresh(ctx, m, ""))
+	_, err := svc.db.ExecContext(ctx, "UPDATE execution_triggers SET atom_until=clock_timestamp()-interval '1 minute'")
+	require.NoError(t, err)
+	svc.initial = startupRules(svc.cfg)
+	require.Nil(t, svc.InitialRules("unrelated"))
+	done := svc.InitialRules(m.Tenant)
+	require.NotNil(t, done)
+	offline.Store(true)
+	svc.reconcile(ctx)
+	select {
+	case <-done:
+		t.Fatal("unavailable source released claims")
+	default:
+	}
+	offline.Store(false)
+	svc.reconcile(ctx)
+	select {
+	case <-done:
+	default:
+		t.Fatal("renewed rule did not release claims")
+	}
+	got, err := svc.registry.Active(ctx, m.Key)
+	require.NoError(t, err)
+	require.EqualValues(t, 7, got.Trigger.Revision)
+	svc.reconcile(ctx)
+}
+
 func TestEditorRevokedDuringReadiness(t *testing.T) {
 	t.Parallel()
 	for _, grant := range []string{"edit", "activate"} {

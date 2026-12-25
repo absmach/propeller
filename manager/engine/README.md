@@ -45,6 +45,11 @@ the Manager and Proplet control network.
 
 Paths resolve beside the file that names them. Manager rejects unknown
 members and execution files over 64 KiB. Omit unused optional fields.
+Every action in an approval must match a loaded template for its tenant,
+trigger, principal, result type and output. Argument mappings must refer to
+visible parameters in every approved version that can select that output.
+Manager rejects an incomplete deployment before opening operator routes.
+
 Keep all live consumers stopped until the first approved revisions are
 active. To stage the cutover, omit stream files while preparing rules,
 check their status, and add the live streams at the agreed input boundary.
@@ -74,6 +79,15 @@ export MANAGER_EXECUTION_FILE=/run/authority/runtime.json
 
 ## Observe and recover
 
+On startup, a tenant with Atom-managed rules waits for a complete rule
+scan before consuming streams, polling schedules or claiming queued work.
+The queue must be reachable and the initial reads must complete. A disabled
+or denied rule stays closed. Temporary outages and expired observations
+defer startup for the affected tenant until a subsequent scan. A tenant
+without managed rules can start immediately. After startup the ordinary
+source leases apply. Monitor the source status and compare backlog against
+the retention window even while Manager's HTTP endpoint is healthy.
+
 Use the [private operations guide](../operator/README.md) for registration,
 activation, incident history, pause, retry and cancellation. Check effective
 source status as well as the lifecycle. Health alone cannot show whether a
@@ -82,7 +96,10 @@ observed readiness check succeeded in the last minute. With no observations
 the measurement is unknown. Dispatch probes again on every placement.
 Duplicate counts are local to live consumers since startup. Monitor disk
 and retention at FluxMQ since this transport cannot report the retention
-floor. A gap stops processing and requires explicit recovery.
+floor. A gap stops processing and reports the group, binding and expected
+and received offsets. Restore missing records before resuming. Operator
+outcomes use the authorization audit logger even if operational logs are
+restricted to warnings.
 
 The Manager polls each configured schedule tenant and inspects a page of
 up to 16 uncertain actions per deployment tenant on startup and every five

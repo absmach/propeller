@@ -14,7 +14,7 @@ func (e *Engine) Operations() operator.Config {
 
 	return operator.Config{
 		Registry: r.Registry(), Catalog: r.Catalog(), Dispatcher: r.Dispatcher(),
-		DB: e.db, Store: e.store, Authority: e.authority, Logger: e.logger, Tenants: r.Tenants(),
+		DB: e.db, Store: e.store, Authority: e.authority, Logger: e.authority.AuditLogger(), Tenants: r.Tenants(),
 		Source: func(ctx context.Context, k execution.Key) (operator.SourceState, error) {
 			s, err := atomsource.Status(ctx, e.db, k)
 
