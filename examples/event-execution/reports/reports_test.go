@@ -173,11 +173,13 @@ func (f *fixture) load() {
 	require.NoError(f.t, err)
 }
 
-func (f *fixture) start() {
+func (f *fixture) start() { f.startWithProjector(f.application) }
+
+func (f *fixture) startWithProjector(writer *application) {
 	ctx, cancel := context.WithCancel(f.ctx)
 	done := make(chan error, 1)
 	var projector sync.WaitGroup
-	projector.Go(func() { f.projectSettled(ctx, f.store) })
+	projector.Go(func() { writer.projectSettled(ctx, f.store) })
 	go func() { done <- f.engine.Start(ctx) }()
 	f.stop = sync.OnceFunc(func() {
 		cancel()
@@ -194,6 +196,50 @@ func (f *fixture) start() {
 	}, 10*time.Second, 50*time.Millisecond)
 }
 
+// Interrupt the projector's writes and conflict readbacks. Checkpoint reads
+// still reach real Atom, as do all other application and engine operations.
+func (f *fixture) startWithStatusOutage() func(execution.Run) {
+	var readbacks sync.Map
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/app/list" {
+			var query struct {
+				Filters []struct{ Field, Value string }
+			}
+			if json.NewDecoder(req.Body).Decode(&query) == nil && len(query.Filters) == 1 {
+				filter := query.Filters[0]
+				switch filter.Field {
+				case "requestKey":
+					rows, err := f.list(req.Context(), "writer", "Progress", filter.Field, filter.Value)
+					if err == nil {
+						_ = json.NewEncoder(w).Encode(record{"items": rows})
+						return
+					}
+				case "step":
+					readbacks.Store(filter.Value, true)
+				}
+			}
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	f.t.Cleanup(server.Close)
+	offline := *f.application
+	offline.URL = server.URL
+	f.startWithProjector(&offline)
+	return func(run execution.Run) {
+		key := step(run.RunID, run.Generation, string(run.State))
+		require.Eventually(f.t, func() bool {
+			_, ok := readbacks.Load(key)
+			return ok
+		}, 10*time.Second, 30*time.Millisecond)
+		f.stop()
+		for _, row := range f.rows("Progress", run.EventID) {
+			require.NotEqual(f.t, key, row["step"])
+		}
+		f.load()
+		f.start()
+	}
+}
+
 func (f *fixture) key(event string) string {
 	trigger, source := "demand", execution.Source{Type: "atom", Binding: "requests"}
 	if event == occurrence {
@@ -202,10 +248,14 @@ func (f *fixture) key(event string) string {
 	return actions.BusinessKey(execution.Input{Tenant: f.Tenant, EventID: event, Source: source}, trigger, "report")
 }
 
-func (f *fixture) create(event, start, end string) record {
+func (f *fixture) command(event, start, end string) record {
 	values := record{"requestKey": event, "creator": f.IDs["requester"], "definition": f.Definition,
 		"windowStart": start, "windowEnd": end, "state": "pending"}
-	body := record{"tenant_id": f.Tenant, "model": "ReportRequest", "values": values}
+	return record{"tenant_id": f.Tenant, "model": "ReportRequest", "values": values}
+}
+
+func (f *fixture) create(event, start, end string) record {
+	body := f.command(event, start, end)
 	var result record
 	require.NoError(f.t, f.post(f.ctx, "requester", "/app/create", body, &result))
 	return body
@@ -319,20 +369,8 @@ func (f *fixture) verified(event string) {
 		require.Contains(f.t, string(pdf), "("+strings.ReplaceAll(row, ",", "    ")+") Tj")
 	}
 	require.Equal(f.t, 1, f.count("SELECT count(*) FROM execution_artifacts WHERE tenant=$1 AND delivery_key=$2 AND media_type='application/pdf' AND state='winner'", f.Tenant, f.key(event)))
-	require.Eventually(f.t, func() bool {
-		progress, err := f.list(f.ctx, "requester", "Progress", "requestKey", event)
-		if err != nil {
-			return false
-		}
-		for _, row := range progress {
-			if row["message"] == "Delivery confirmed" {
-				return true
-			}
-		}
-		return false
-	}, 10*time.Second, 100*time.Millisecond)
+	f.status(run, "Delivery confirmed")
 	f.message(event, "Private PDF ready")
-	f.message(event, "Delivery confirmed")
 	rows := strings.Split(strings.TrimSpace(expected), "\n")
 	totals := strings.Split(rows[len(rows)-1], ",")
 	f.t.Logf("%s verified rows=%d readings=%s Wh=%s PDF=%d bytes, one mail POST", event, len(rows)-2, totals[1], totals[2], len(pdf))
@@ -350,6 +388,7 @@ func TestReports(t *testing.T) {
 		err := f.db.QueryRowContext(f.ctx, "SELECT EXISTS (SELECT FROM execution_atom_cursors WHERE tenant=$1 AND binding='requests')", f.Tenant).Scan(&ready)
 		return err == nil && ready
 	}, 10*time.Second, 50*time.Millisecond)
+	f.invalidCommands()
 	body := f.create("on-demand", first, second)
 	require.ErrorIs(t, f.post(f.ctx, "requester", "/app/create", body, nil), execution.ErrConflict)
 	values := body["values"].(record)
@@ -361,9 +400,16 @@ func TestReports(t *testing.T) {
 	f.create("large", third, fourth)
 	f.verified("large")
 	f.create("error", first, second)
-	f.wait("error", execution.Retryable)
+	f.status(f.wait("error", execution.Retryable), "Attempt interrupted, retry pending")
 	f.noPartial("error")
 	f.verified("error")
+	f.create("bad-range", first, third)
+	invalid := f.wait("bad-range", execution.Failed)
+	require.Equal(t, "refused", invalid.Reason)
+	f.status(invalid, "Request refused, check the window and permissions")
+	require.Empty(t, f.rows("ReportFile", invalid.EventID))
+	require.Zero(t, f.count("SELECT count(*) FROM execution_artifacts WHERE tenant=$1 AND delivery_key=$2", f.Tenant, f.key(invalid.EventID)))
+	require.Zero(t, f.count("SELECT count(*) FROM execution_deliveries WHERE tenant=$1 AND delivery_key=$2", f.Tenant, f.key(invalid.EventID)))
 	f.denied()
 	f.stop()
 	audit, err := os.ReadFile(filepath.Join(f.dir, "audit.log"))
@@ -371,17 +417,44 @@ func TestReports(t *testing.T) {
 	require.Equal(t, 3, bytes.Count(audit, []byte(`"msg":"report download","decision":"denied"`)))
 	require.False(t, bytes.Contains(audit, []byte(mailbox)))
 	require.False(t, bytes.Contains(audit, []byte(f.sink.token)))
-	require.Equal(t, 7, f.count("SELECT count(*) FROM execution_runs WHERE tenant=$1", f.Tenant))
+	require.Equal(t, 8, f.count("SELECT count(*) FROM execution_runs WHERE tenant=$1", f.Tenant))
 	require.Equal(t, 5, f.count("SELECT count(*) FROM execution_actions WHERE tenant=$1 AND state='confirmed'", f.Tenant))
 	require.Equal(t, 1, f.count("SELECT count(*) FROM execution_deliveries WHERE tenant=$1 AND outcome='unknown'", f.Tenant))
-	require.Equal(t, 2, f.count("SELECT count(*) FROM execution_runs WHERE tenant=$1 AND state='failed' AND reason='refused'", f.Tenant))
+	require.Equal(t, 3, f.count("SELECT count(*) FROM execution_runs WHERE tenant=$1 AND state='failed' AND reason='refused'", f.Tenant))
 	f.sink.mu.Lock()
 	defer f.sink.mu.Unlock()
 	require.Len(t, f.sink.posts, 5)
 	for _, posts := range f.sink.posts {
 		require.Len(t, posts, 1)
 	}
-	t.Log("PASS 7 logical runs, 5 confirmed, 2 denied, 5 mail POSTs, 1 recovered by GET")
+	t.Log("PASS 8 logical runs, 5 confirmed, 2 denied, 1 invalid window, 5 mail POSTs, 1 recovered by GET")
+}
+
+func (f *fixture) invalidCommands() {
+	for _, test := range [][3]string{
+		{"report:1", first, second},
+		{"_leading", first, second},
+		{strings.Repeat("a", 129), first, second},
+		{"milliseconds", "2026-01-01T08:00:00.000Z", second},
+		{"offset", first, "2026-01-02T09:00:00+01:00"},
+		{"wrong-hour", "2026-01-01T08:05:00Z", "2026-01-02T08:05:00Z"},
+	} {
+		body := f.command(test[0], test[1], test[2])
+		require.ErrorIs(f.t, f.post(f.ctx, "requester", "/app/create", body, nil), execution.ErrInvalid, test[0])
+		require.Empty(f.t, f.rows("ReportRequest", test[0]))
+	}
+	f.t.Log("PASS Atom rejected invalid keys and noncanonical browser timestamps before creation")
+}
+
+func (f *fixture) status(run execution.Run, message string) {
+	f.t.Helper()
+	key := step(run.RunID, run.Generation, string(run.State))
+	require.Eventually(f.t, func() bool {
+		rows, err := f.list(f.ctx, "requester", "Progress", "step", key)
+		return err == nil && len(rows) == 1 && rows[0]["requestKey"] == run.EventID &&
+			rows[0]["generation"] == float64(run.Generation) && rows[0]["message"] == message
+	}, 10*time.Second, 50*time.Millisecond, "%s: %s", run.EventID, message)
+	f.message(run.EventID, message)
 }
 
 func (f *fixture) message(event, message string) {
@@ -460,22 +533,23 @@ func (f *fixture) schedule() {
 	require.Equal(t, 1, f.count("SELECT count(*) FROM execution_occurrences WHERE tenant=$1 AND schedule_id='morning' AND intended_at=$2", f.Tenant, at))
 	run := f.wait(occurrence, execution.Retryable)
 	require.Equal(t, "not_sent", run.Reason)
+	f.status(run, "Attempt interrupted, retry pending")
 	f.stop()
 	f.noPartial(occurrence)
 	f.load()
-	f.start()
+	restart := f.startWithStatusOutage()
 	run = f.wait(occurrence, execution.Uncertain)
 	require.Equal(t, "delivery_unknown", run.Reason)
-	f.message(occurrence, "Delivery unconfirmed, checking receipt")
+	restart(run)
+	f.status(run, "Delivery unconfirmed, checking receipt")
 	require.Eventually(t, func() bool { f.sink.mu.Lock(); defer f.sink.mu.Unlock(); return f.sink.lookups > 0 }, 10*time.Second, 30*time.Millisecond)
-	f.stop()
 	require.ErrorIs(t, f.store.Retry(ctx, run.RunID, run.Generation), execution.ErrConflict)
 	f.sink.mu.Lock()
 	f.sink.receipt = true
 	f.sink.mu.Unlock()
-	f.load()
-	f.start()
 	f.verified(occurrence)
+	f.status(run, "Delivery unconfirmed, checking receipt")
+	t.Log("PASS recovered interrupted uncertain status, then confirmed in the same generation")
 	reg := f.engine.Runner().Registry()
 	change := func(state execution.Lifecycle) {
 		require.NoError(t, f.authority.Authorize(caller, authz.Pause, f.Tenant, "daily"))
@@ -498,7 +572,6 @@ func (f *fixture) schedule() {
 func (f *fixture) noPartial(event string) {
 	require.Empty(f.t, f.rows("ReportFile", event))
 	require.Equal(f.t, 0, f.count("SELECT count(*) FROM execution_artifacts WHERE tenant=$1 AND delivery_key=$2 AND media_type='application/pdf' AND reference IS NOT NULL", f.Tenant, f.key(event)))
-	f.message(event, "Attempt interrupted, retry pending")
 }
 
 func (f *fixture) renderer(ctx context.Context, e actions.Effect, data []byte, out io.Writer) error {
@@ -617,7 +690,7 @@ func (f *fixture) denied() {
 			}
 		}
 		f.load()
-		f.start()
+		restart := f.startWithStatusOutage()
 		f.create(test.event, first, second)
 		select {
 		case <-reached:
@@ -632,9 +705,10 @@ func (f *fixture) denied() {
 		close(release)
 		run := f.wait(test.event, execution.Failed)
 		require.Equal(t, "refused", run.Reason)
-		f.message(test.event, test.reason)
+		restart(run)
+		f.status(run, test.reason)
 		require.Equal(t, 0, f.count("SELECT count(*) FROM execution_deliveries WHERE tenant=$1 AND delivery_key=$2", f.Tenant, f.key(test.event)))
-		t.Logf("Atom status %q, no delivery reservation", test.reason)
+		t.Logf("Recovered interrupted Atom status %q after restart, no delivery reservation", test.reason)
 		if test.event == "no-data" {
 			require.Empty(t, f.rows("ReportFile", test.event))
 			require.Equal(t, 0, f.count("SELECT count(*) FROM execution_artifacts WHERE tenant=$1 AND delivery_key=$2", f.Tenant, f.key(test.event)))
@@ -696,5 +770,22 @@ func TestWindow(t *testing.T) {
 	} {
 		_, _, err := window(bounds[0], bounds[1])
 		require.ErrorIs(t, err, delivery.ErrDenied)
+	}
+}
+
+func TestOutcome(t *testing.T) {
+	a := &application{}
+	for _, test := range []struct {
+		state           execution.RunState
+		reason, message string
+	}{
+		{execution.Retryable, "not_sent", "Attempt interrupted, retry pending"},
+		{execution.Failed, "not_sent", "Report failed, no automatic retries remain"},
+		{execution.Failed, "worker_timeout", "Report failed, no automatic retries remain"},
+		{execution.Succeeded, "", "Report rejected by window validation"},
+	} {
+		got, err := a.outcome(t.Context(), execution.Run{State: test.state, Reason: test.reason})
+		require.NoError(t, err)
+		require.Equal(t, test.message, got)
 	}
 }

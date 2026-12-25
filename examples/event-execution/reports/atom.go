@@ -46,6 +46,8 @@ func request(req *http.Request, out any) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	switch resp.StatusCode {
+	case http.StatusBadRequest:
+		return execution.ErrInvalid
 	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
 		return delivery.ErrDenied
 	case http.StatusConflict:

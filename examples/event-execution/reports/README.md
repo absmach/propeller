@@ -61,14 +61,26 @@ The browser can close as soon as Atom confirms creation.
 }
 ```
 
+Use a stable key matching `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`. Preserve the
+key on retries and compare the existing command after a uniqueness conflict.
+The colon in `report:1` is invalid. The scheduled key
+`occurrence:2026-01-02T08:00:00Z` belongs to the separate `ScheduledRequest`
+model, which only the service can create.
+
+Send consecutive calendar dates in the exact UTC form `YYYY-MM-DDT08:00:00Z`.
+Atom rejects malformed keys, offsets and fractional seconds with HTTP 400
+before creating a record. For a JavaScript Date at exactly 08:00 UTC,
+`date.toISOString().replace(/\.000Z$/, "Z")` removes the zero milliseconds.
+The application rejects invalid calendar dates and ranges other than 24
+hours with a visible refusal before reading data or reserving files or mail.
+
 On reconnect, use `POST /app/list` with the same tenant and a filter on
 `requestKey` for `Progress` and `ReportFile`. The command keeps its original
-pending state for reconciliation. Read the append-only progress messages
-for the current attempt generation. For example, “Private PDF ready”
-can coexist with “Delivery unconfirmed, checking receipt”. Only “Delivery
-confirmed” means a successful send. Preserve the request key on retries
-and compare the existing command after a uniqueness conflict. The scheduled
-example uses `occurrence:2026-01-02T08:00:00Z` in `ScheduledRequest`.
+pending state for reconciliation. Read the highest `generation` of progress.
+Within that generation, the final outcome takes precedence over earlier
+checkpoints and uncertainty, regardless of row order. For example, “Private
+PDF ready” can coexist with “Delivery unconfirmed, checking receipt”.
+Only “Delivery confirmed” means a successful send.
 
 ## Data and expected results
 
@@ -109,11 +121,12 @@ total,3,21
 | Missed schedule | Recover one 08:00 occurrence at 08:05. The 08:06 tick accepts none. The PDF contains the same two rows and total as the first request. |
 | Large input | Read 1,025 readings of 2 Wh in 17 pages. One populated hour totals 2,050 Wh. |
 | Renderer error | A test renderer exits after the PDF header. No partial PDF or reference is available. A retry uses the same CSV and succeeds. |
+| Invalid window | A syntactically valid 48-hour request fails with a visible refusal. No artifact or mail reservation is created. |
 | Data revoked | Withdraw data access after preparation begins and before reading. No object or mail reservation is created. |
 | Recipient revoked | Withdraw receipt rights after the PDF is ready. The owner retains the file. No mail is submitted. |
 
-Expect seven logical runs, five confirmed deliveries and two audited
-refusals. The [schema](reports.cedarschema) and [policy](reports.cedar)
+Expect eight logical runs, five confirmed deliveries, two access denials
+and one invalid window. The [schema](reports.cedarschema) and [policy](reports.cedar)
 bind requests to their creator, separate service-created occurrences from
 browser requests and deny updates to the definition, requests, progress
 and file references. Only grant switches change in place. To change a
@@ -135,9 +148,13 @@ creator and status write, and records redacted download decisions.
   A separate local HTTPS sink accepts one POST and drops the response.
   The action becomes uncertain. A negative lookup cannot authorize a resend.
   After another restart, a positive GET confirms that same submission.
-  The original reservation stays fenced. The status service projects
-  completion into Atom independently of the browser and of read-only lookup.
-  This small example rescans one page of settled runs on restart.
+  The original reservation stays fenced.
+* The test returns HTTP 503 for status writes and their readbacks during
+  the uncertain delivery and both access denials. On restart the projector
+  rescans one bounded page of run history and appends each outcome once
+  per run and generation. Immutable phase checkpoints identify which step
+  was refused. Only a retryable run reports “retry pending”. Exhausted
+  attempts report failure. The projector never sends or looks up mail.
 * To stop only the morning schedule, authenticate the requester, authorize
   `Pause` on the dedicated `daily` trigger, read its registry generation and
   call `SetLifecycle` with that generation and `execution.Paused`. Keep the
@@ -152,7 +169,7 @@ creator and status write, and records redacted download decisions.
 ## Local measurement and limits
 
 One local race-enabled run on December 25, 2026 with PostgreSQL 15.13 and
-Go 1.27.3 took **31.50 seconds** and measured **595.7 MiB peak RSS**.
+Go 1.27.3 took **37.71 seconds** and measured **586.5 MiB peak RSS**.
 The on-demand and scheduled PDFs were each 728 bytes. The empty PDF was
 653 bytes and the large-input PDF was 701 bytes.
 

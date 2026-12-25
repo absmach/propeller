@@ -10,8 +10,12 @@ action "requestReport", "readData", "download", "deliver", "receive", "scheduleR
   principal: [Human, ServiceAccount], resource: [ReportDefinition]
 };
 entity ReportRequest in [Tenant] {
-  tenant: Tenant, @revision version: Long, @unique requestKey: String, creator: Human, definition: ReportDefinition,
-  windowStart: String, windowEnd: String, state: String
+  tenant: Tenant, @revision version: Long, creator: Human, definition: ReportDefinition,
+  // Match atomsource command keys and the component's UTC seconds envelope.
+  @unique @pattern("^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$") requestKey: String,
+  @pattern("^[0-9]{4}-[0-9]{2}-[0-9]{2}T08:00:00Z$") windowStart: String,
+  @pattern("^[0-9]{4}-[0-9]{2}-[0-9]{2}T08:00:00Z$") windowEnd: String,
+  state: String
 };
 // Separate namespace for occurrences so a browser cannot claim their keys.
 entity ScheduledRequest in [Tenant] {

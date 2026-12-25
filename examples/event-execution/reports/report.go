@@ -125,9 +125,13 @@ func (r *report) download(ctx context.Context, bearer string, ref delivery.Refer
 	return data, nil
 }
 
+func step(id execution.RunID, generation int64, phase string) string {
+	return fmt.Sprintf("%s-%d-%s", id.ID, generation, phase)
+}
+
 func (a *application) progress(ctx context.Context, e actions.Effect, phase, message string) error {
 	return a.append(ctx, "Progress", "step", record{
-		"step": fmt.Sprintf("%s-%d-%s", e.Key, e.Generation, phase), "requestKey": e.EventID,
+		"step": step(e.RunID, e.Generation, phase), "requestKey": e.EventID,
 		"definition": a.Definition, "actor": e.Actor, "principal": e.Principal,
 		"generation": float64(e.Generation), "message": message,
 	})
@@ -144,6 +148,11 @@ func (r *report) Send(ctx context.Context, e actions.Effect) execution.Delivery 
 		field(e, "definition") != r.Definition || e.Revision != 1 {
 		return execution.Refused
 	}
+	// The schema checks the envelope. Check calendar dates and the exact
+	// range before reserving an artifact or accessing any meter readings.
+	if _, _, err := window(field(e, "start"), field(e, "end")); err != nil {
+		return execution.Refused
+	}
 	if e.Source.Type == "schedule" {
 		if err := r.append(ctx, "ScheduledRequest", "requestKey", record{"requestKey": e.EventID, "creator": e.Actor,
 			"definition": r.Definition, "windowStart": field(e, "start"), "windowEnd": field(e, "end")}); err != nil {
@@ -153,30 +162,26 @@ func (r *report) Send(ctx context.Context, e actions.Effect) execution.Delivery 
 	if r.progress(ctx, e, "start", "Preparing hourly energy readings") != nil {
 		return execution.NotSent
 	}
-	for _, step := range []struct {
-		phase, denial string
-		adapter       actions.Adapter
+	for _, stage := range []struct {
+		phase   string
+		adapter actions.Adapter
 	}{
-		{"csv", "Data access denied", r.csv},
-		{"pdf", "Rendering denied", r.pdf},
-		{"mail", "Delivery denied", r.mail},
+		{"csv", r.csv},
+		{"pdf", r.pdf},
+		{"mail", r.mail},
 	} {
-		if r.before != nil && r.before(ctx, e, step.phase) != nil {
+		if stage.phase == "pdf" && r.progress(ctx, e, "render", "Rendering private PDF") != nil {
 			return execution.NotSent
 		}
-		outcome := step.adapter.Send(ctx, e)
-		if outcome != execution.Confirmed {
-			message := step.denial
-			switch outcome {
-			case execution.NotSent:
-				message = "Attempt interrupted, retry pending"
-			case execution.Unknown:
-				message = "Delivery unconfirmed, checking receipt"
-			}
-			_ = r.progress(ctx, e, step.phase, message)
+		if r.before != nil && r.before(ctx, e, stage.phase) != nil {
+			return execution.NotSent
+		}
+		// Only the store knows whether this attempt will actually retry.
+		// Return its true outcome even if Atom's status writer is down.
+		if outcome := stage.adapter.Send(ctx, e); outcome != execution.Confirmed {
 			return outcome
 		}
-		if step.phase == "pdf" {
+		if stage.phase == "pdf" {
 			ref, err := r.pdf.Winner(ctx, e)
 			if err != nil {
 				return execution.NotSent
@@ -313,32 +318,89 @@ func (r *report) writePDF(ctx context.Context, data []byte, out io.Writer) error
 	return cmd.Run()
 }
 
-// The status projector can replay a settled run after a restart. In particular,
-// a positive lookup must become visible without writing from Adapter.Lookup.
+// Each phase has a required, immutable checkpoint before its adapter runs.
+// A refusal has no provider detail in history. Recover its phase from this
+// generation's checkpoints, without re-evaluating now-changed permissions.
+func (a *application) refusal(ctx context.Context, run execution.Run) (string, error) {
+	rows, err := a.list(ctx, "writer", "Progress", "requestKey", run.EventID)
+	if err != nil {
+		return "", err
+	}
+	seen := make(map[string]bool)
+	for _, row := range rows {
+		if key, ok := row["step"].(string); ok {
+			seen[key] = true
+		}
+	}
+	switch {
+	case seen[step(run.RunID, run.Generation, "ready")]:
+		return "Delivery denied", nil
+	case seen[step(run.RunID, run.Generation, "render")]:
+		return "Rendering denied", nil
+	case seen[step(run.RunID, run.Generation, "start")]:
+		return "Data access denied", nil
+	default:
+		return "Request refused, check the window and permissions", nil
+	}
+}
+
+func (a *application) outcome(ctx context.Context, run execution.Run) (string, error) {
+	switch run.State {
+	case execution.Succeeded:
+		// A false component result selects no action. It is never evidence
+		// of delivery, even though computation itself succeeded.
+		if run.Action == nil {
+			return "Report rejected by window validation", nil
+		}
+		if run.Action.State == execution.ActionConfirmed {
+			return "Delivery confirmed", nil
+		}
+	case execution.Uncertain:
+		return "Delivery unconfirmed, checking receipt", nil
+	case execution.Retryable:
+		return "Attempt interrupted, retry pending", nil
+	case execution.Failed:
+		if run.Reason == "refused" {
+			return a.refusal(ctx, run)
+		}
+		return "Report failed, no automatic retries remain", nil
+	case execution.Canceled:
+		return "Report canceled", nil
+	}
+	return "", execution.ErrUnapproved
+}
+
+// Only the scoped projector publishes durable outcomes. It never calls Send
+// or Lookup. Reconciliation can change uncertain to confirmed in the same
+// generation, so each outcome needs its own immutable step.
 func (a *application) project(ctx context.Context, run execution.Run) error {
 	if run.Tenant != a.Tenant || run.Actor != a.IDs["requester"] || run.Principal != a.IDs["runner"] ||
-		run.Revision != 1 || run.Digest != a.Digest || run.State != execution.Succeeded ||
-		run.Action == nil || run.Action.State != execution.ActionConfirmed {
+		run.Revision != 1 || run.Digest != a.Digest || (run.TriggerID != "daily" && run.TriggerID != "demand") {
 		return execution.ErrUnapproved
 	}
+	message, err := a.outcome(ctx, run)
+	if err != nil {
+		return err
+	}
 	return a.append(ctx, "Progress", "step", record{
-		"step": run.ID.String() + "-confirmed", "requestKey": run.EventID, "definition": a.Definition,
-		"actor": run.Actor, "principal": run.Principal, "generation": float64(run.Generation), "message": "Delivery confirmed",
+		"step": step(run.RunID, run.Generation, string(run.State)), "requestKey": run.EventID, "definition": a.Definition,
+		"actor": run.Actor, "principal": run.Principal, "generation": float64(run.Generation), "message": message,
 	})
 }
 
-// This fixture's seven runs fit in a single bounded page. Rescan after a
-// restart to cover a lost completion or an interrupted Atom status write.
+// This fixture fits in one bounded history page. Rebuild the cache on restart
+// and retry unacknowledged writes until Atom confirms the immutable record.
 func (a *application) projectSettled(ctx context.Context, store execution.Store) {
-	projected := map[execution.RunID]bool{}
+	projected := map[string]bool{}
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		page, err := store.List(ctx, a.Tenant, execution.History{State: execution.Succeeded, Limit: execution.MaxBatch})
+		page, err := store.List(ctx, a.Tenant, execution.History{Limit: execution.MaxBatch})
 		if err == nil {
 			for _, run := range page {
-				if !projected[run.RunID] && a.project(ctx, run) == nil {
-					projected[run.RunID] = true
+				key := step(run.RunID, run.Generation, string(run.State))
+				if !projected[key] && a.project(ctx, run) == nil {
+					projected[key] = true
 				}
 			}
 		}
