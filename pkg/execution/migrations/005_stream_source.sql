@@ -3,14 +3,34 @@
 -- the local source index in the same transaction as the pointer change.
 CREATE TABLE execution_stream_epochs (
     tenant TEXT PRIMARY KEY,
-    epoch BIGINT NOT NULL
+    epoch BIGINT NOT NULL,
+    refresh BIGINT NOT NULL
 );
 
 -- +migrate StatementBegin
 CREATE FUNCTION execution_stream_invalidate() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    prior TIMESTAMPTZ;
+    deadline TIMESTAMPTZ;
+    invalidate BIGINT := 1;
 BEGIN
-    INSERT INTO execution_stream_epochs (tenant, epoch) VALUES (NEW.tenant, 1)
-        ON CONFLICT (tenant) DO UPDATE SET epoch = execution_stream_epochs.epoch + 1;
+    IF TG_OP = 'UPDATE' AND OLD.active_revision IS NOT DISTINCT FROM NEW.active_revision
+        AND OLD.lifecycle = NEW.lifecycle THEN
+        -- The registry-only installation has no atom_until column. Ignore
+        -- draft edits. An extension of an unexpired lease refreshes cached
+        -- deadlines but does not invalidate an authorized selection.
+        prior := (to_jsonb(OLD)->>'atom_until')::timestamptz;
+        deadline := (to_jsonb(NEW)->>'atom_until')::timestamptz;
+        IF prior IS NOT DISTINCT FROM deadline THEN
+            RETURN NEW;
+        END IF;
+        IF prior > clock_timestamp() AND deadline > prior THEN
+            invalidate := 0;
+        END IF;
+    END IF;
+    INSERT INTO execution_stream_epochs (tenant, epoch, refresh) VALUES (NEW.tenant, invalidate, 1)
+        ON CONFLICT (tenant) DO UPDATE SET epoch = execution_stream_epochs.epoch + invalidate,
+            refresh = execution_stream_epochs.refresh + 1;
     RETURN NEW;
 END;
 $$;
@@ -58,6 +78,7 @@ CREATE TABLE execution_stream_origins (
     subtopic TEXT NOT NULL,
     protocol TEXT NOT NULL,
     trace_parent TEXT NOT NULL,
+    max_pending INTEGER NOT NULL CHECK (max_pending BETWEEN 1 AND 10000),
     state_key TEXT NOT NULL,
     PRIMARY KEY (tenant, receipt_id),
     FOREIGN KEY (tenant, receipt_id) REFERENCES execution_receipts ON DELETE CASCADE

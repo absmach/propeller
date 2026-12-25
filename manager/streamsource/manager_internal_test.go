@@ -197,9 +197,12 @@ func TestAtomicProgressAndLostAck(t *testing.T) {
 	require.NoError(t, m.process(ctx, delivery(c, 0)))
 	require.EqualValues(t, 1, m.Status().Replayed)
 	require.NoError(t, m.process(ctx, delivery(c, 1)))
-	_, dup, err := m.commit(ctx, &later)
-	require.NoError(t, err)
-	require.True(t, dup)
+	// This selection predates the winner. Re-read and authorize the winner's
+	// pins before acknowledging it as a duplicate.
+	_, _, err = m.commit(ctx, &later)
+	require.ErrorIs(t, err, errChanged)
+	require.NoError(t, m.process(ctx, delivery(c, 1)))
+	require.EqualValues(t, 2, m.Status().Replayed)
 	require.EqualValues(t, 2, query(t, db, "SELECT count(*) FROM execution_runs"))
 	c.StreamID = "changed"
 	_, err = newManager(c, db, &gate{}).resume(ctx)

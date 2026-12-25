@@ -80,7 +80,7 @@ func New(c Config, db *sql.DB, a *authz.Authority) (*Manager, error) {
 
 func newManager(c Config, db *sql.DB, a authority) *Manager {
 	m := &Manager{
-		cfg: c, db: db, authority: a, publishers: map[string]bool{}, cache: index{epoch: -1},
+		cfg: c, db: db, authority: a, publishers: map[string]bool{}, cache: index{refresh: -1},
 		decisions: make(chan Decision, execution.MaxBatch),
 		status:    Status{Tenant: c.Tenant, Binding: c.Binding, Channel: c.Channel, Group: c.group(), Mode: c.Mode, NextOffset: c.StartOffset, LastOffset: -1},
 	}
@@ -260,7 +260,7 @@ func (m *Manager) consume(ctx context.Context, messages <-chan amqp.Delivery) er
 func classify(err error) error {
 	switch {
 	case errors.Is(err, ErrGap), errors.Is(err, ErrPosition), errors.Is(err, ErrFanOut),
-		errors.Is(err, ErrBackpressure), errors.Is(err, execution.ErrReceiptConflict):
+		errors.Is(err, errChanged), errors.Is(err, ErrBackpressure), errors.Is(err, execution.ErrReceiptConflict):
 		return err
 	case errors.Is(err, authz.ErrUnavailable), errors.Is(err, execution.ErrUnapproved), errors.Is(err, authz.ErrUnauthorized):
 		return ErrAuthority
@@ -284,19 +284,21 @@ func (m *Manager) process(ctx context.Context, d amqp.Delivery) error {
 	if n > next {
 		return gap(next, n)
 	}
-	if n < next {
+	if n < next && m.cfg.Mode == Shadow {
 		m.observe(&event{offset: n}, next, true)
 
 		return nil
 	}
-	for {
+	for stale := 0; ; {
 		e := event{offset: n}
 		if err := m.prepare(ctx, &e, d); err != nil {
 			return err
 		}
 		after, duplicate, err := m.commit(ctx, &e)
-		if errors.Is(err, errChanged) {
-			return errChanged
+		if errors.Is(err, errChanged) && stale < 2 {
+			stale++
+
+			continue
 		}
 		if !errors.Is(err, ErrBackpressure) {
 			if err == nil {

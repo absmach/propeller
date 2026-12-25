@@ -122,11 +122,23 @@ checkpoint and receipts. Do not turn on a second independent effect writer.
   the loss before a new group starts. Do not silently reset to first or last.
   Replay in another group only inside the execution receipt retention
   window (at least 30 days after settlement). Never delete active cursors.
-  Restrict and expire rejection records per operator audit policy.
+  Keep rejection evidence for the replay window too. A redelivery below the
+  cursor with neither receipt nor rejection evidence stops with ErrPosition.
+* Live replay checks the retained receipt **before** applying current filters
+  or fan-out limits. The verified publisher, original payload digest, broker
+  timestamp, trace, protocol and physical route must agree. A changed or
+  malformed replacement stops with ErrReceiptConflict and no ACK. Recheck
+  the original pinned versions against current input permissions, even after
+  publication or retirement. A denied replay leaves the cursor unchanged.
+  No new run or rejection is created for an existing receipt.
 * Local matching caches up to 128 active versions for the exact source.
-  A per-tenant epoch changes with the registry in PostgreSQL. A final
-  check rolls back stale selections, including empty ones. Resolve typed
-  filters and arguments locally, then authorize each match outside locks.
+  A per-tenant epoch tracks registry publication and eligibility in PostgreSQL.
+  Extending a valid Atom lease refreshes cached deadlines without interrupting
+  in-flight authorization. A final check rolls back stale selections,
+  including empty ones. On a race with publication, expiry or a competing
+  receipt, reselect and reauthorize up to twice on the same connection
+  before using the connection retry budget. Resolve typed filters and
+  arguments locally, then authorize each match outside locks.
   Authorization failures leave the position unchanged. Malformed data,
   wrong topic, publisher or protocol, invalid metadata and oversize bodies
   are counted with fixed codes. No rejected body is persisted. A missing
@@ -140,10 +152,13 @@ checkpoint and receipts. Do not turn on a second independent effect writer.
   Pending stream runs and a nonempty static stateKey are checked across
   Managers under a tenant transaction lock. For that key, successive inputs
   wait until all runs of the prior input are terminal. A single input's
-  fan-out can run concurrently. Use one ordered partition per key. Drain
-  before manual retries of older failed work. Backpressure waits outside
-  locks and rechecks authority. Connection and admission errors use 0–10
-  retries with exponential delay capped at 3.2 seconds.
+  fan-out can run concurrently. Use one ordered partition per key. Each
+  receipt saves maxPending. The strictest bound among open stream receipts
+  applies to the tenant. Manual retries use the same lock and return
+  `execution.ErrStreamCapacity` without reopening a run if another input
+  owns the key or the budget is full. Retry after that work settles.
+  Admission waits outside locks and rechecks authority. Connection and
+  admission errors use 0–10 retries with exponential delay capped at 3.2 seconds.
 
 ## Shadow and observation
 
@@ -160,8 +175,9 @@ Read `Status()` through tenant-authorized administration. Offsets are the
 next expected and last observed delivery (-1 before the first). Counters
 are process-local. RetentionHeadroomKnown is false because the transport
 does not report the retention floor. Monitor broker storage independently.
-Drain `Decisions()` for accepted and rejected records. Join the stable
-event ID to a separately trusted test input and use the exact trigger IDs
+Drain `Decisions()` for accepted and rejected records. Both carry a stable
+event ID derived from the verified transport offset. Join that ID to a
+separately trusted test input and use the exact trigger IDs
 and revisions to simulate the function in isolation. The feed reports
 admission decisions only. It contains no arguments or outputs. Its 64 slots
 are best effort. Check Dropped and replay from the desired start on loss.

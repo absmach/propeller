@@ -7,11 +7,12 @@ import (
 	"fmt"
 
 	"github.com/absmach/propeller/pkg/execution"
+	"github.com/google/uuid"
 )
 
 var (
 	ErrGap          = errors.New("stream retention gap")
-	ErrBackpressure = errors.New("stream backlog or state key busy")
+	ErrBackpressure = execution.ErrStreamCapacity
 )
 
 const position = `tenant=$1 AND binding=$2 AND channel=$3 AND group_name=$4`
@@ -42,47 +43,29 @@ func (m *Manager) resume(ctx context.Context) (int64, error) {
 }
 
 func (e *event) fence(ctx context.Context, tx *sql.Tx) error {
-	if e.input.Tenant == "" {
+	if e.input.Tenant == "" || e.receipt != uuid.Nil {
 		return nil
 	}
-	epoch, now, err := generation(ctx, tx, e.input.Tenant)
+	v, err := generation(ctx, tx, e.input.Tenant)
 	if err != nil {
 		return err
 	}
-	if epoch != e.epoch || !e.until.IsZero() && !e.until.After(now) {
+	if v.epoch != e.epoch || !e.until.IsZero() && !e.until.After(v.now) {
 		return errChanged
 	}
 
 	return nil
 }
 
-// Serialize the capacity check across groups and Managers for this tenant.
-// A state key orders successive inputs, including action and retry stages.
-// Never hold a transaction open while waiting for a predecessor to settle.
-func (c Config) capacity(ctx context.Context, tx *sql.Tx, n int) error {
-	if n == 0 {
-		return nil
-	}
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,334))`, c.Tenant); err != nil {
-		return err
-	}
-	var pending int
-	var busy bool
-	err := tx.QueryRowContext(ctx, `SELECT COALESCE(sum(r.open_runs),0),
-        COALESCE(bool_or($2<>'' AND o.state_key=$2),false)
-        FROM execution_receipts r JOIN execution_stream_origins o USING (tenant,receipt_id)
-        WHERE r.tenant=$1 AND r.source_type='stream' AND r.open_runs>0`, c.Tenant, c.StateKey).Scan(&pending, &busy)
-	if err != nil {
-		return err
-	}
-	if busy || pending+n > c.MaxPending {
-		return ErrBackpressure
-	}
-
-	return nil
-}
-
 func (c Config) record(ctx context.Context, tx *sql.Tx, e *event) (bool, error) {
+	if e.receipt != uuid.Nil || e.reason != "" {
+		if err := c.confirm(ctx, tx, e); err != nil {
+			return false, err
+		}
+		if e.receipt != uuid.Nil {
+			return true, nil
+		}
+	}
 	if e.reason != "" {
 		_, err := tx.ExecContext(ctx, `INSERT INTO execution_stream_rejections
             (tenant,binding,channel,group_name,stream_offset,reason) VALUES ($1,$2,$3,$4,$5,$6)`,
@@ -95,34 +78,30 @@ func (c Config) record(ctx context.Context, tx *sql.Tx, e *event) (bool, error) 
 		ids[i] = match.TriggerID
 	}
 	receipt, err := execution.AcceptInTx(ctx, tx, e.input, ids)
+	// A newly published revision may reject the old selection's arguments.
+	// AcceptInTx rolls back to its savepoint on validation failure.
+	if errors.Is(err, execution.ErrInvalid) {
+		if changed := e.fence(ctx, tx); changed != nil {
+			return false, changed
+		}
+	}
 	if err != nil {
 		return false, err
 	}
+	// A competing group may have won after prepare. Reselect locally
+	// so its exact pins pass the same replay authorization.
 	if receipt.Duplicate {
-		// Separate replay groups may overlap. Never relabel old work with
-		// newly selected revisions or a different physical input route.
-		var same bool
-		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM execution_stream_origins WHERE tenant=$1 AND receipt_id=$2
-            AND stream_id=$3 AND queue_name=$4 AND stream_offset=$5 AND subtopic=$6 AND state_key=$7)`,
-			c.Tenant, receipt.ID, c.StreamID, c.Queue, e.offset, c.Subtopic, c.StateKey).Scan(&same)
-		if err != nil {
-			return false, err
-		}
-		if !same {
-			return false, ErrPosition
-		}
-
-		return true, nil
+		return false, errChanged
 	}
 	if len(receipt.Runs) != len(ids) {
 		return false, errChanged
 	}
-	if err := c.capacity(ctx, tx, len(e.matches)); err != nil {
-		return false, err
-	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO execution_stream_origins
-        (tenant,receipt_id,stream_id,queue_name,stream_offset,subtopic,protocol,trace_parent,state_key)
-        VALUES ($1,$2,$3,$4,$5,$6,'mqtt',$7,$8)`, c.Tenant, receipt.ID, c.StreamID, c.Queue, e.offset, c.Subtopic, e.parent, c.StateKey)
+        (tenant,receipt_id,stream_id,queue_name,stream_offset,subtopic,protocol,trace_parent,state_key,max_pending)
+        VALUES ($1,$2,$3,$4,$5,$6,'mqtt',$7,$8,$9)`, c.Tenant, receipt.ID, c.StreamID, c.Queue, e.offset, c.Subtopic, e.parent, c.StateKey, c.MaxPending)
+	if err == nil && len(e.matches) > 0 {
+		err = execution.CheckStreamCapacity(ctx, tx, c.Tenant, receipt.ID)
+	}
 
 	return false, err
 }
@@ -151,6 +130,10 @@ func (m *Manager) commit(ctx context.Context, e *event) (next int64, duplicate b
 		return 0, false, err
 	}
 	if e.offset < next {
+		if err := c.confirmEarlier(ctx, tx, e); err != nil {
+			return 0, false, err
+		}
+
 		return next, true, nil
 	}
 	if e.offset > next {

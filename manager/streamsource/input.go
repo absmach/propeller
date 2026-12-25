@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/absmach/propeller/pkg/execution"
+	"github.com/google/uuid"
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
@@ -57,6 +58,7 @@ func trace(h amqp.Table) (id, parent string, valid bool) {
 }
 
 type event struct {
+	receipt uuid.UUID
 	input   execution.Input
 	offset  int64
 	parent  string
@@ -70,6 +72,7 @@ type event struct {
 // metadata. Only trusted-service projection from a subscribe-only queue.
 func (m *Manager) decode(e *event, d amqp.Delivery) map[string]jsontext.Value {
 	h, c := d.Headers, m.cfg
+	e.input.EventID = fmt.Sprintf("%s:%s:0:%d", c.StreamID, c.Queue, e.offset)
 	actor, _ := h["external_id"].(string)
 	stamp, _ := h["x-stream-timestamp"].(int64)
 	id, parent, valid := trace(h)
@@ -92,7 +95,7 @@ func (m *Manager) decode(e *event, d amqp.Delivery) map[string]jsontext.Value {
 		e.parent = parent
 		e.input = execution.Input{
 			Tenant: c.Tenant, Source: c.source(), Actor: actor, EventTime: time.UnixMilli(stamp).UTC(),
-			EventID: fmt.Sprintf("%s:%s:0:%d", c.StreamID, c.Queue, e.offset), TraceID: id, Payload: d.Body,
+			EventID: e.input.EventID, TraceID: id, Payload: d.Body,
 		}
 
 		return fields
@@ -111,24 +114,30 @@ type candidate struct {
 // Epoch equality avoids scanning the registry on cache hits. The final epoch
 // fence also catches a first activation when no candidate existed before.
 type index struct {
-	epoch   int64
+	refresh int64
 	entries []candidate
 }
 
-func generation(ctx context.Context, db interface {
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}, tenant string,
-) (int64, time.Time, error) {
-	var n int64
-	var now time.Time
-	err := db.QueryRowContext(ctx, `SELECT COALESCE((SELECT epoch FROM execution_stream_epochs WHERE tenant=$1),0),
-        statement_timestamp()`, tenant).Scan(&n, &now)
-
-	return n, now, err
+type version struct {
+	epoch, refresh int64
+	now            time.Time
 }
 
-func (m *Manager) refresh(ctx context.Context, epoch int64) error {
-	if epoch == m.cache.epoch {
+type queryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func generation(ctx context.Context, db queryer, tenant string) (version, error) {
+	var v version
+	err := db.QueryRowContext(ctx, `SELECT COALESCE(epoch,0),COALESCE(refresh,0),statement_timestamp()
+        FROM (SELECT $1::text AS tenant) AS route LEFT JOIN execution_stream_epochs USING(tenant)`, tenant).
+		Scan(&v.epoch, &v.refresh, &v.now)
+
+	return v, err
+}
+
+func (m *Manager) refresh(ctx context.Context, revision int64) error {
+	if revision == m.cache.refresh {
 		return nil
 	}
 	c := m.cfg
@@ -149,7 +158,7 @@ func (m *Manager) refresh(ctx context.Context, epoch int64) error {
 		return err
 	}
 	defer rows.Close()
-	next := index{epoch: epoch}
+	next := index{refresh: revision}
 	for rows.Next() {
 		if len(next.entries) >= execution.MaxCandidates {
 			return ErrFanOut
@@ -204,18 +213,24 @@ func (m *Manager) selectMatches(e *event, fields map[string]jsontext.Value, now 
 
 func (m *Manager) prepare(ctx context.Context, e *event, d amqp.Delivery) error {
 	fields := m.decode(e, d)
+	if m.cfg.Mode == Live {
+		replay, err := m.replay(ctx, e)
+		if err != nil || replay || e.offset < m.Status().NextOffset {
+			return err
+		}
+	}
 	if fields == nil {
 		return nil
 	}
-	epoch, now, err := generation(ctx, m.db, m.cfg.Tenant)
+	v, err := generation(ctx, m.db, m.cfg.Tenant)
 	if err != nil {
 		return err
 	}
-	if err := m.refresh(ctx, epoch); err != nil {
+	if err := m.refresh(ctx, v.refresh); err != nil {
 		return err
 	}
-	e.epoch = epoch
-	selected, err := m.selectMatches(e, fields, now)
+	e.epoch = v.epoch
+	selected, err := m.selectMatches(e, fields, v.now)
 	if errors.Is(err, execution.ErrInvalid) {
 		e.reason = "payload"
 
