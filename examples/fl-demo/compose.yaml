@@ -49,6 +49,9 @@ services:
     restart: on-failure
 
   local-data-store:
+    env_file:
+      - path: ./fl.toml.d/participants.env
+        required: false
     build:
       context: ../examples/fl-demo/local-data-store
       dockerfile: Dockerfile
@@ -60,10 +63,6 @@ services:
     environment:
       DATA_DIR: /data/datasets
       DATA_STORE_PORT: "8083"
-      # Pass participant UUIDs for auto-seeding
-      PROPLET_ENTITY_ID: ${PROPLET_ENTITY_ID}
-      PROPLET_2_ENTITY_ID: ${PROPLET_2_ENTITY_ID}
-      PROPLET_3_ENTITY_ID: ${PROPLET_3_ENTITY_ID}
       # Alternative: use FL_DATASET_PARTICIPANTS="uuid1,uuid2,uuid3" if preferred
       FL_DATASET_PARTICIPANTS: ${FL_DATASET_PARTICIPANTS:-}
     networks:
@@ -83,6 +82,18 @@ services:
       - propeller-base-net
     restart: on-failure
 
+  proxy:
+    extends:
+      file: compose.propeller.yaml
+      service: proxy
+    volumes:
+      - type: bind
+        source: ./fl.toml.d/proxy.toml
+        target: /config.toml
+        read_only: true
+        bind:
+          create_host_path: false
+
   coordinator-http:
     build:
       context: ../examples/fl-demo/coordinator-http
@@ -98,11 +109,15 @@ services:
       MODEL_REGISTRY_URL: http://model-registry:8081
       AGGREGATOR_URL: http://aggregator:8082
       MQTT_BROKER: tcp://fluxmq-node1:1883
-      MQTT_ENTITY_ID: ${COORDINATOR_ENTITY_ID}
-      MQTT_USERNAME: ${COORDINATOR_ENTITY_ID}
-      MQTT_PASSWORD: ${COORDINATOR_API_KEY}
+      MQTT_CONFIG: /coordinator.toml
     volumes:
       - fl-models:/tmp/fl-models
+      - type: bind
+        source: ./fl.toml.d/coordinator.toml
+        target: /coordinator.toml
+        read_only: true
+        bind:
+          create_host_path: false
     networks:
       - propeller-base-net
     restart: on-failure
@@ -112,6 +127,14 @@ services:
   # ============================================================================
 
   manager:
+    user: "${PROPELLER_UID:-1000}:${PROPELLER_GID:-1000}"
+    volumes:
+      - type: bind
+        source: ./fl.toml.d/manager.toml
+        target: /config.toml
+        read_only: true
+        bind:
+          create_host_path: false
     # Override to build from source (includes FL endpoints)
     # When using multiple -f files, build context is resolved relative to first file's directory (docker/)
     # So '..' goes from docker/ to project root, then dockerfile is relative to that context
@@ -121,16 +144,13 @@ services:
       args:
         SVC: manager
     image: propeller-manager:local
+    networks: [propeller-base-net]
     environment:
       MANAGER_LOG_LEVEL: ${MANAGER_LOG_LEVEL:-info}
       MANAGER_INSTANCE_ID: ${MANAGER_INSTANCE_ID:-}
       MANAGER_MQTT_ADDRESS: ${MANAGER_MQTT_ADDRESS:-tcp://fluxmq-node1:1883}
       MANAGER_MQTT_QOS: ${MANAGER_MQTT_QOS:-2}
       MANAGER_MQTT_TIMEOUT: ${MANAGER_MQTT_TIMEOUT:-30s}
-      MANAGER_TENANT_ID: ${MANAGER_TENANT_ID}
-      MANAGER_CHANNEL_ID: ${MANAGER_CHANNEL_ID}
-      MANAGER_ENTITY_ID: ${MANAGER_ENTITY_ID}
-      MANAGER_API_KEY: ${MANAGER_API_KEY}
       MANAGER_HTTP_HOST: ${MANAGER_HTTP_HOST:-0.0.0.0}
       MANAGER_HTTP_PORT: ${MANAGER_HTTP_PORT:-7070}
       MANAGER_HTTP_SERVER_CERT: ${MANAGER_HTTP_SERVER_CERT:-}
@@ -139,7 +159,7 @@ services:
       MANAGER_TRACE_RATIO: ${MANAGER_TRACE_RATIO:-0.0}
       MANAGER_COORDINATOR_URL: http://coordinator-http:8080
     ports:
-      - "${MANAGER_HTTP_PORT:-7070}:${MANAGER_HTTP_PORT:-7070}"
+      - "127.0.0.1:${MANAGER_HTTP_PORT:-7070}:${MANAGER_HTTP_PORT:-7070}"
     depends_on:
       - coordinator-http
 
@@ -148,6 +168,14 @@ services:
   # ============================================================================
 
   proplet:
+    user: "${PROPELLER_UID:-1000}:${PROPELLER_GID:-1000}"
+    volumes:
+      - type: bind
+        source: ./fl.toml.d/proplet-1.toml
+        target: /home/proplet/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
     # Override to build from source (includes FL endpoints)
     # When using multiple -f files, build context is resolved relative to first file's directory (docker/)
     # So '..' goes from docker/ to project root, then dockerfile is relative to that context
@@ -155,6 +183,7 @@ services:
       context: ..
       dockerfile: docker/Dockerfile.proplet
     image: propeller-proplet:local
+    networks: [propeller-base-net]
     environment:
       PROPLET_LOG_LEVEL: ${PROPLET_LOG_LEVEL:-info}
       PROPLET_INSTANCE_ID: proplet-1
@@ -162,10 +191,6 @@ services:
       PROPLET_MQTT_QOS: ${PROPLET_MQTT_QOS:-2}
       PROPLET_MQTT_TIMEOUT: ${PROPLET_MQTT_TIMEOUT:-30s}
       PROPLET_LIVELINESS_INTERVAL: ${PROPLET_LIVELINESS_INTERVAL:-10s}
-      PROPLET_TENANT_ID: ${PROPLET_TENANT_ID}
-      PROPLET_CHANNEL_ID: ${PROPLET_CHANNEL_ID}
-      PROPLET_ENTITY_ID: ${PROPLET_ENTITY_ID}
-      PROPLET_API_KEY: ${PROPLET_API_KEY}
       PROPLET_EXTERNAL_WASM_RUNTIME: ${PROPLET_EXTERNAL_WASM_RUNTIME:-/usr/local/bin/wasmtime}
       DATA_STORE_URL: http://local-data-store:8083
       MODEL_REGISTRY_URL: http://model-registry:8081
@@ -182,6 +207,14 @@ services:
   # ============================================================================
 
   proplet-2:
+    user: "${PROPELLER_UID:-1000}:${PROPELLER_GID:-1000}"
+    volumes:
+      - type: bind
+        source: ./fl.toml.d/proplet-2.toml
+        target: /home/proplet/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
     # Build from source (includes FL endpoints)
     # When using multiple -f files, build context is resolved relative to first file's directory (docker/)
     # So '..' goes from docker/ to project root, then dockerfile is relative to that context
@@ -202,10 +235,6 @@ services:
       PROPLET_MQTT_QOS: ${PROPLET_MQTT_QOS:-2}
       PROPLET_MQTT_TIMEOUT: ${PROPLET_MQTT_TIMEOUT:-30s}
       PROPLET_LIVELINESS_INTERVAL: ${PROPLET_LIVELINESS_INTERVAL:-10s}
-      PROPLET_TENANT_ID: ${PROPLET_TENANT_ID}
-      PROPLET_CHANNEL_ID: ${PROPLET_CHANNEL_ID}
-      PROPLET_ENTITY_ID: ${PROPLET_2_ENTITY_ID}
-      PROPLET_API_KEY: ${PROPLET_2_API_KEY}
       PROPLET_EXTERNAL_WASM_RUNTIME: ${PROPLET_EXTERNAL_WASM_RUNTIME:-/usr/local/bin/wasmtime}
       DATA_STORE_URL: http://local-data-store:8083
       MODEL_REGISTRY_URL: http://model-registry:8081
@@ -216,6 +245,14 @@ services:
       disable: true
 
   proplet-3:
+    user: "${PROPELLER_UID:-1000}:${PROPELLER_GID:-1000}"
+    volumes:
+      - type: bind
+        source: ./fl.toml.d/proplet-3.toml
+        target: /home/proplet/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
     # Build from source (includes FL endpoints)
     # When using multiple -f files, build context is resolved relative to first file's directory (docker/)
     # So '..' goes from docker/ to project root, then dockerfile is relative to that context
@@ -236,10 +273,6 @@ services:
       PROPLET_MQTT_QOS: ${PROPLET_MQTT_QOS:-2}
       PROPLET_MQTT_TIMEOUT: ${PROPLET_MQTT_TIMEOUT:-30s}
       PROPLET_LIVELINESS_INTERVAL: ${PROPLET_LIVELINESS_INTERVAL:-10s}
-      PROPLET_TENANT_ID: ${PROPLET_TENANT_ID}
-      PROPLET_CHANNEL_ID: ${PROPLET_CHANNEL_ID}
-      PROPLET_ENTITY_ID: ${PROPLET_3_ENTITY_ID}
-      PROPLET_API_KEY: ${PROPLET_3_API_KEY}
       PROPLET_EXTERNAL_WASM_RUNTIME: ${PROPLET_EXTERNAL_WASM_RUNTIME:-/usr/local/bin/wasmtime}
       DATA_STORE_URL: http://local-data-store:8083
       MODEL_REGISTRY_URL: http://model-registry:8081

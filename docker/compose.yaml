@@ -12,12 +12,12 @@ networks:
         - subnet: 172.30.0.0/24
 
 volumes:
-  propeller-atom-db-volume:
-  propeller-fluxmq-node1-volume:
+  propeller-atom-v2-db-volume:
+  propeller-fluxmq-v2-node1-volume:
 
 services:
   atom-db:
-    image: docker.io/postgres:18.0-alpine3.22
+    image: docker.io/postgres:18.4-alpine
     container_name: propeller-atom-db
     restart: on-failure
     environment:
@@ -27,7 +27,7 @@ services:
     networks:
       - propeller-base-net
     volumes:
-      - propeller-atom-db-volume:/var/lib/postgresql/data
+      - propeller-atom-v2-db-volume:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
@@ -35,21 +35,23 @@ services:
       retries: 60
 
   atom:
-    image: ghcr.io/absmach/atom:${ATOM_IMAGE_TAG}
-    pull_policy: always
+    image: ${ATOM_IMAGE:-propeller/atom-v2:73bb216c7}
+    pull_policy: never
+    user: "${PROPELLER_UID:-1000}:${PROPELLER_GID:-1000}"
     container_name: propeller-atom
     restart: on-failure
     depends_on:
       atom-db:
         condition: service_healthy
     ports:
-      - "${ATOM_HTTP_PORT}:${ATOM_HTTP_PORT}"
-      - "${ATOM_GRPC_PORT}:${ATOM_GRPC_PORT}"
+      - "127.0.0.1:${ATOM_HTTP_PORT}:${ATOM_HTTP_PORT}"
     volumes:
-      - ./atom/atom-bootstrap.yaml:/etc/atom/atom-bootstrap.yaml:ro
+      - ./atom:/etc/atom/app:ro
       # gRPC mTLS material for the broker auth callout: Atom's gRPC listener
       # server certificate and the CA that signs FluxMQ's client certificate.
-      - ./ssl/certs:/certs:ro
+      - ./ssl/certs/atom-grpc-server.crt:/certs/atom-grpc-server.crt:ro
+      - ./ssl/certs/atom-grpc-server.key:/certs/atom-grpc-server.key:ro
+      - ./ssl/certs/ca.crt:/certs/ca.crt:ro
     environment:
       DATABASE_URL: "postgres://${ATOM_DB_USER}:${ATOM_DB_PASS}@atom-db:5432/${ATOM_DB_NAME}"
       LISTEN_ADDR: "0.0.0.0:${ATOM_HTTP_PORT}"
@@ -70,31 +72,20 @@ services:
       JWT_EXPIRY_SECS: ${ATOM_JWT_EXPIRY_SECS}
       ATOM_LOGIN_FAILURE_LIMIT: ${ATOM_LOGIN_FAILURE_LIMIT:-1000}
       ATOM_LOGIN_FAILURE_WINDOW_SECS: ${ATOM_LOGIN_FAILURE_WINDOW_SECS:-30}
-      ATOM_BOOTSTRAP_FILE: ${ATOM_BOOTSTRAP_FILE:-/etc/atom/atom-bootstrap.yaml}
+      ATOM_APP_DIR: /etc/atom/app
+      ATOM_APP_STRICT: "true"
+      ATOM_APP_WITHOUT: files
+      ATOM_BOOTSTRAP_FILE: /etc/atom/app/atom-bootstrap.yaml
       # Native FluxMQ broker auth callout: Atom implements FluxMQ's AuthService
       # over gRPC, so FluxMQ authenticates/authorizes directly against Atom with
       # no adapter service in between. Requires gRPC mutual TLS.
       ATOM_BROKER_AUTH_ENABLED: ${ATOM_BROKER_AUTH_ENABLED:-true}
-      ATOM_BROKER_TOPIC_TEMPLATE: ${ATOM_BROKER_TOPIC_TEMPLATE:-m/{tenant}/c/{resource}/{subtopic}}
-      ATOM_BROKER_TOPIC_REF: ${ATOM_BROKER_TOPIC_REF:-uuid}
+      ATOM_BROKER_TOPIC_TEMPLATE: ${ATOM_BROKER_TOPIC_TEMPLATE:?set the broker topic template}
+      ATOM_BROKER_TOPIC_MODEL: ${ATOM_BROKER_TOPIC_MODEL:-PropellerChannel}
       ATOM_BROKER_CREDENTIAL_KIND: ${ATOM_BROKER_CREDENTIAL_KIND:-shared_key}
       ATOM_GRPC_TLS_CERT_PATH: ${ATOM_GRPC_TLS_CERT_PATH:-/certs/atom-grpc-server.crt}
       ATOM_GRPC_TLS_KEY_PATH: ${ATOM_GRPC_TLS_KEY_PATH:-/certs/atom-grpc-server.key}
       ATOM_GRPC_TLS_CLIENT_CA_PATH: ${ATOM_GRPC_TLS_CLIENT_CA_PATH:-/certs/ca.crt}
-    networks:
-      - propeller-base-net
-
-  atom-ui:
-    image: ghcr.io/absmach/atom-ui:${ATOM_UI_IMAGE_TAG:-latest}
-    pull_policy: always
-    container_name: propeller-atom-ui
-    restart: on-failure
-    depends_on:
-      - atom
-    environment:
-      ATOM_GRAPHQL_URL: http://atom:${ATOM_HTTP_PORT:-8080}/graphql
-    ports:
-      - ${ATOM_UI_HTTP_PORT:-3005}:3000
     networks:
       - propeller-base-net
 
@@ -110,7 +101,7 @@ services:
     restart: on-failure
     ports:
       - "${MG_COAP_PORT}:5683/udp"
-      - "${MG_FLUXMQ_API_PORT}:8082"
+      - "127.0.0.1:${MG_FLUXMQ_API_PORT}:8082"
     networks:
       propeller-base-net:
         ipv4_address: 172.30.0.201
@@ -121,7 +112,7 @@ services:
       - ./ssl/certs/fluxmq-atom-client.crt:/etc/fluxmq/certs/fluxmq-atom-client.crt:ro
       - ./ssl/certs/fluxmq-atom-client.key:/etc/fluxmq/certs/fluxmq-atom-client.key:ro
       - ./ssl/certs/ca.crt:/etc/fluxmq/certs/ca.crt:ro
-      - propeller-fluxmq-node1-volume:/tmp/fluxmq
+      - propeller-fluxmq-v2-node1-volume:/tmp/fluxmq
 
   nginx:
     image: docker.io/nginx:1.31.5-alpine3.24
@@ -135,26 +126,35 @@ services:
       - type: bind
         source: ${MG_NGINX_SERVER_CERT:-./ssl/certs/propeller-server.crt}
         target: /etc/ssl/certs/propeller-server.crt
+        read_only: true
       - type: bind
         source: ${MG_NGINX_SERVER_KEY:-./ssl/certs/propeller-server.key}
         target: /etc/ssl/private/propeller-server.key
+        read_only: true
       - type: bind
         source: ${MG_NGINX_SERVER_CLIENT_CA:-./ssl/certs/ca.crt}
         target: /etc/ssl/certs/ca.crt
+        read_only: true
       - type: bind
         source: ${MG_NGINX_SERVER_DHPARAM:-./ssl/dhparam.pem}
         target: /etc/ssl/certs/dhparam.pem
+        read_only: true
     ports:
-      - ${MG_NGINX_HTTP_PORT}:${MG_NGINX_HTTP_PORT}
-      - ${MG_NGINX_SSL_PORT}:${MG_NGINX_SSL_PORT}
-      - ${MG_NGINX_MQTT_PORT}:${MG_NGINX_MQTT_PORT}
-      - ${MG_NGINX_MQTT_V5_PORT}:${MG_NGINX_MQTT_V5_PORT}
-      - ${MG_NGINX_MQTTS_PORT}:${MG_NGINX_MQTTS_PORT}
-      - ${MG_NGINX_AMQP_PORT}:${MG_NGINX_AMQP_PORT}
+      - 127.0.0.1:${MG_NGINX_HTTP_PORT}:${MG_NGINX_HTTP_PORT}
+      - 127.0.0.1:${MG_NGINX_SSL_PORT}:${MG_NGINX_SSL_PORT}
+      - 127.0.0.1:${MG_NGINX_MQTT_PORT}:${MG_NGINX_MQTT_PORT}
+      - 127.0.0.1:${MG_NGINX_MQTT_V5_PORT}:${MG_NGINX_MQTT_V5_PORT}
+      - 127.0.0.1:${MG_NGINX_MQTTS_PORT}:${MG_NGINX_MQTTS_PORT}
+      - 127.0.0.1:${MG_NGINX_AMQP_PORT}:${MG_NGINX_AMQP_PORT}
     networks:
       - propeller-base-net
-    env_file:
-      - .env
+    environment:
+      ATOM_HTTP_PORT: ${ATOM_HTTP_PORT}
+      MG_NGINX_SERVER_NAME: ${MG_NGINX_SERVER_NAME}
+      MG_NGINX_MQTT_PORT: ${MG_NGINX_MQTT_PORT}
+      MG_NGINX_MQTT_V5_PORT: ${MG_NGINX_MQTT_V5_PORT}
+      MG_NGINX_MQTTS_PORT: ${MG_NGINX_MQTTS_PORT}
+      MG_NGINX_AMQP_PORT: ${MG_NGINX_AMQP_PORT}
     depends_on:
       - fluxmq-node1
     ulimits:

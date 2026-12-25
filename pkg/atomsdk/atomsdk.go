@@ -1,3 +1,4 @@
+// Package atomsdk provisions the Propeller control channel on Atom V2.
 package atomsdk
 
 import (
@@ -6,457 +7,320 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"maps"
 	"net/http"
-	"sync"
+	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 const (
-	loginPath = "/auth/login"
-
-	createEntityMutation = `mutation($tid:ID!,$name:String!){
-		createEntity(input:{kind:service,name:$name,tenantId:$tid,attributes:{}}){id}
-	}`
-
-	createSharedKeyMutation = `mutation($eid:ID!,$desc:String!){
-		createSharedKey(entityId:$eid, input:{
-			description:$desc
-		}){credentialId key expiresAt}
-	}`
-
-	createResourceMutation = `mutation($tid:ID!,$name:String!){
-		createResource(input:{kind:"channel",name:$name,tenantId:$tid,attributes:{}}){id}
-	}`
-
-	createPermissionBlockMutation = `mutation($tid:ID!,$cid:ID!,$aid1:ID!,$aid2:ID!){
-		createPermissionBlock(input:{
-			tenantId:$tid,
-			scopeMode:"object",
-			objectKind:"resource",
-			objectType:"resource:channel",
-			objectId:$cid,
-			effect:allow,
-			actionIds:[$aid1,$aid2]
-		}){id}
-	}`
-
-	createDirectPolicyMutation = `mutation($tid:ID!,$sid:ID!,$pbid:ID!){
-		createDirectPolicy(input:{tenantId:$tid,subjectKind:entity,subjectId:$sid,permissionBlockId:$pbid}){id}
-	}`
-
-	deleteEntityMutation = `mutation($id:ID!){
-		deleteEntity(id:$id)
-	}`
-
-	deleteResourceMutation = `mutation($id:ID!){
-		deleteResource(id:$id)
-	}`
-
-	createTenantMutation = `mutation($name:String!){
-		createTenant(input:{name:$name}){id name}
-	}`
-
-	tenantsQuery = `query{
-		tenants(limit:100){items{id name}}
-	}`
-
-	actionsQuery = `query{
-		actions(limit:100,offset:0){items{id name}}
-	}`
-)
-
-const (
-	entityKindService = "service"
-	defaultTimeout    = 30 * time.Second
+	active       = "active"
+	modelField   = "model"
+	tenantField  = "tenant_id"
+	channelModel = "PropellerChannel"
 )
 
 type Config struct {
 	AtomURL string
-	Token   string
 }
 
 type SDK interface {
-	Login(ctx context.Context, identifier, secret string) (string, error)
-	CreateTenant(ctx context.Context, name, token string) (string, error)
-	EnsureTenant(ctx context.Context, name, token string) (string, error)
-	CreateServiceEntity(ctx context.Context, name, tenantID, token string) (string, error)
-	CreateSharedKey(ctx context.Context, entityID, description, token string) (string, error)
-	CreateResource(ctx context.Context, name, tenantID, token string) (string, error)
-	Connect(ctx context.Context, entityID, resourceID, tenantID, token string) error
-	DeleteEntity(ctx context.Context, id, token string) error
-	DeleteResource(ctx context.Context, id, token string) error
+	Login(ctx context.Context, identifier, secret string) (*Session, error)
 }
 
-type Entity struct {
-	ID string
+// A Session holds the operator bearer token only for the lifetime of the command.
+type Session struct {
+	url    string
+	client *http.Client
+	token  string
 }
 
-type Resource struct {
-	ID string
-}
-
-type sdk struct {
-	cfg       Config
-	client    *http.Client
-	actionIDs map[string]string
-	mu        sync.RWMutex
-}
+type sdk struct{ url string }
 
 func New(cfg Config) SDK {
-	return &sdk{
-		cfg: cfg,
-		client: &http.Client{
-			Timeout: defaultTimeout,
-		},
-		actionIDs: make(map[string]string),
-	}
+	return sdk{url: strings.TrimRight(cfg.AtomURL, "/")}
 }
 
-type graphQLRequest struct {
-	Query     string         `json:"query"`
-	Variables map[string]any `json:"variables,omitempty"`
-}
+type fields map[string]any
 
-type graphQLResponse struct {
-	Data   map[string]json.RawMessage `json:"data"`
-	Errors []graphQLError             `json:"errors,omitempty"`
-}
-
-type graphQLError struct {
-	Message string `json:"message"`
-}
-
-type loginResponse struct {
-	Token     string    `json:"token"`
-	EntityID  string    `json:"entity_id"`
-	ExpiresAt time.Time `json:"expires_at"`
-}
-
-func (s *sdk) Login(ctx context.Context, identifier, secret string) (string, error) {
-	payload, err := json.Marshal(map[string]string{
-		"identifier": identifier,
-		"secret":     secret,
-		"kind":       "password",
-	})
+func (s sdk) Login(ctx context.Context, identifier, secret string) (*Session, error) {
+	session := &Session{url: s.url, client: &http.Client{
+		Timeout:       30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
+	var reply struct{ Token string }
+	err := session.post(ctx, "/auth/login", fields{"identifier": identifier, "secret": secret, "kind": "password"}, &reply)
 	if err != nil {
-		return "", fmt.Errorf("marshal login request: %w", err)
+		return nil, fmt.Errorf("failed to sign into Atom (check the operator account and password): %w", err)
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.AtomURL+loginPath, bytes.NewReader(payload))
-	if err != nil {
-		return "", fmt.Errorf("create login request: %w", err)
+	if reply.Token == "" {
+		return nil, errors.New("missing Atom login token")
 	}
-	req.Header.Set("Content-Type", "application/json")
+	session.token = reply.Token
 
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("login request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("read login response: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("login failed with status %d: %s", resp.StatusCode, string(raw))
-	}
-
-	var lr loginResponse
-	if err := json.Unmarshal(raw, &lr); err != nil {
-		return "", fmt.Errorf("unmarshal login response: %w", err)
-	}
-
-	if lr.Token == "" {
-		return "", errors.New("login returned empty token")
-	}
-
-	return lr.Token, nil
+	return session, nil
 }
 
-func (s *sdk) CreateTenant(ctx context.Context, name, token string) (string, error) {
-	data, err := s.gql(ctx, createTenantMutation, map[string]any{
-		"name": name,
-	}, token)
-	if err != nil {
-		return "", err
-	}
-
-	var tenant struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal(data["createTenant"], &tenant); err != nil {
-		return "", fmt.Errorf("unmarshal createTenant response: %w", err)
-	}
-
-	return tenant.ID, nil
+type record struct {
+	ID, Name, Status, TenantID, Kind, ExternalID, Deployment string
 }
 
-func (s *sdk) EnsureTenant(ctx context.Context, name, token string) (string, error) {
-	data, err := s.gql(ctx, tenantsQuery, nil, token)
-	if err != nil {
-		return "", fmt.Errorf("query tenants: %w", err)
-	}
+type page struct{ Items []record }
 
-	var tenants struct {
-		Items []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"items"`
+// EnsureTenant and EnsureService use preallocated IDs. A lost reply can be
+// reconciled without taking ownership of an unrelated account by display name.
+func (s *Session) EnsureTenant(ctx context.Context, id, name string, create bool) error {
+	var tenants page
+	vars := fields{"id": id}
+	if err := s.gql(ctx, "tenants", `query($id:ID!){tenants(id:$id){items{id name status}}}`, vars, &tenants); err != nil {
+		return err
 	}
-	if err := json.Unmarshal(data["tenants"], &tenants); err != nil {
-		return "", fmt.Errorf("unmarshal tenants response: %w", err)
+	if tenants.Items == nil {
+		return errors.New("missing tenant list")
 	}
-
-	for _, t := range tenants.Items {
-		if t.Name == name {
-			return t.ID, nil
+	if len(tenants.Items) == 0 && create {
+		var tenant record
+		vars["name"] = name
+		if err := s.gql(ctx, "createTenant", `mutation($id:ID!,$name:String!){createTenant(input:{id:$id,name:$name}){id name status}}`, vars, &tenant); err != nil {
+			return err
 		}
+		tenants.Items = []record{tenant}
 	}
-
-	return s.CreateTenant(ctx, name, token)
-}
-
-func (s *sdk) CreateServiceEntity(ctx context.Context, name, tenantID, token string) (string, error) {
-	data, err := s.gql(ctx, createEntityMutation, map[string]any{
-		"tid":  tenantID,
-		"name": name,
-	}, token)
-	if err != nil {
-		return "", err
-	}
-
-	var entity struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal(data["createEntity"], &entity); err != nil {
-		return "", fmt.Errorf("unmarshal createEntity response: %w", err)
-	}
-
-	if entity.ID == "" {
-		return "", errors.New("createEntity returned empty id")
-	}
-
-	return entity.ID, nil
-}
-
-// CreateSharedKey issues a machine shared key (CredentialKind::SharedKey) for
-// the entity. Propeller services present this key as their MQTT password; Atom's
-// native broker auth callout verifies shared keys, whereas access-token bearer
-// keys are only accepted by the legacy fluxmq-auth adapter.
-func (s *sdk) CreateSharedKey(ctx context.Context, entityID, description, token string) (string, error) {
-	data, err := s.gql(ctx, createSharedKeyMutation, map[string]any{
-		"eid":  entityID,
-		"desc": description,
-	}, token)
-	if err != nil {
-		return "", err
-	}
-
-	var key struct {
-		CredentialID string `json:"credentialId"`
-		Key          string `json:"key"`
-	}
-	if err := json.Unmarshal(data["createSharedKey"], &key); err != nil {
-		return "", fmt.Errorf("unmarshal createSharedKey response: %w", err)
-	}
-	if key.Key == "" {
-		return "", errors.New("createSharedKey returned empty key")
-	}
-
-	return key.Key, nil
-}
-
-func (s *sdk) CreateResource(ctx context.Context, name, tenantID, token string) (string, error) {
-	data, err := s.gql(ctx, createResourceMutation, map[string]any{
-		"tid":  tenantID,
-		"name": name,
-	}, token)
-	if err != nil {
-		return "", err
-	}
-
-	var resource struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal(data["createResource"], &resource); err != nil {
-		return "", fmt.Errorf("unmarshal createResource response: %w", err)
-	}
-
-	if resource.ID == "" {
-		return "", errors.New("createResource returned empty id")
-	}
-
-	return resource.ID, nil
-}
-
-func (s *sdk) Connect(ctx context.Context, entityID, resourceID, tenantID, token string) error {
-	actionIDs, err := s.findActionIDs(ctx, token, "publish", "subscribe")
-	if err != nil {
-		return fmt.Errorf("lookup action ids: %w", err)
-	}
-
-	pbData, err := s.gql(ctx, createPermissionBlockMutation, map[string]any{
-		"tid":  tenantID,
-		"cid":  resourceID,
-		"aid1": actionIDs["publish"],
-		"aid2": actionIDs["subscribe"],
-	}, token)
-	if err != nil {
-		return fmt.Errorf("create permission block: %w", err)
-	}
-
-	var pb struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal(pbData["createPermissionBlock"], &pb); err != nil {
-		return fmt.Errorf("unmarshal createPermissionBlock response: %w", err)
-	}
-
-	_, err = s.gql(ctx, createDirectPolicyMutation, map[string]any{
-		"tid":  tenantID,
-		"sid":  entityID,
-		"pbid": pb.ID,
-	}, token)
-	if err != nil {
-		return fmt.Errorf("create direct policy: %w", err)
+	if len(tenants.Items) != 1 || tenants.Items[0].ID != id || tenants.Items[0].Status != active || (name != "" && tenants.Items[0].Name != name) {
+		return errors.New("tenant missing, inactive or mismatched")
 	}
 
 	return nil
 }
 
-func (s *sdk) DeleteEntity(ctx context.Context, id, token string) error {
-	_, err := s.gql(ctx, deleteEntityMutation, map[string]any{
-		"id": id,
-	}, token)
-
-	return err
-}
-
-func (s *sdk) DeleteResource(ctx context.Context, id, token string) error {
-	_, err := s.gql(ctx, deleteResourceMutation, map[string]any{
-		"id": id,
-	}, token)
-
-	return err
-}
-
-func (s *sdk) gql(ctx context.Context, query string, vars map[string]any, token string) (map[string]json.RawMessage, error) {
-	body, err := json.Marshal(graphQLRequest{Query: query, Variables: vars})
-	if err != nil {
-		return nil, fmt.Errorf("marshal graphql request: %w", err)
+func (s *Session) EnsureService(ctx context.Context, tenant, id, name, external string, create bool) error {
+	var entities page
+	vars := fields{"id": id, "tid": tenant}
+	if err := s.gql(ctx, "entities", `query($tid:ID!,$id:String!){
+		entities(tenantId:$tid,id:$id,kind:service){items{id kind name status tenantId externalId}}
+	}`, vars, &entities); err != nil {
+		return err
+	}
+	if entities.Items == nil {
+		return errors.New("missing service list")
+	}
+	if len(entities.Items) == 0 && create {
+		var entity record
+		vars["name"] = name
+		vars["external"] = external
+		if err := s.gql(ctx, "createEntity", `mutation($tid:ID!,$id:ID!,$name:String!,$external:String!){
+			createEntity(input:{id:$id,kind:service,name:$name,tenantId:$tid,externalId:$external}){id kind name status tenantId externalId}
+		}`, vars, &entity); err != nil {
+			return err
+		}
+		entities.Items = []record{entity}
+	}
+	want := record{ID: id, TenantID: tenant, Kind: "service", Status: active, Name: name, ExternalID: external}
+	if len(entities.Items) != 1 || entities.Items[0] != want {
+		return errors.New("service account missing, inactive or mismatched")
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.AtomURL+"/graphql", bytes.NewReader(body))
+	return nil
+}
+
+func (s *Session) EnsureChannel(ctx context.Context, tenant, deployment, name, expectedID string) (string, error) {
+	var records page
+	input := fields{
+		tenantField: tenant, modelField: channelModel,
+		"filters": []fields{{"field": "deployment", "op": "eq", "value": deployment}},
+	}
+	if err := s.gql(ctx, "appList", `query($i:JSON!){appList(input:$i)}`, fields{"i": input}, &records); err != nil {
+		return "", err
+	}
+	if records.Items == nil {
+		return "", errors.New("missing channel list")
+	}
+	if len(records.Items) == 0 && expectedID == "" {
+		var channel record
+		values := fields{"deployment": deployment, "name": name}
+		err := s.gql(ctx, "appCreate", `mutation($i:JSON!){appCreate(input:$i)}`, fields{"i": fields{tenantField: tenant, modelField: channelModel, "values": values}}, &channel)
+		if err != nil {
+			return "", err
+		}
+		records.Items = []record{{ID: channel.ID, Deployment: deployment, Name: name}}
+	}
+	if len(records.Items) != 1 {
+		return "", errors.New("expected a single control channel")
+	}
+	c := records.Items[0]
+	if uuid.Validate(c.ID) != nil || c.Deployment != deployment || c.Name != name || (expectedID != "" && expectedID != c.ID) {
+		return "", errors.New("mismatched control channel")
+	}
+
+	return c.ID, nil
+}
+
+func (s *Session) AddTenantMember(ctx context.Context, tenant, entity string) error {
+	return s.mutate(ctx, "addTenantMember", `mutation($tid:ID!,$eid:ID!){
+		addTenantMember(tenantId:$tid,entityId:$eid,roles:["propeller"])
+	}`, fields{"tid": tenant, "eid": entity})
+}
+
+func (s *Session) Allowed(ctx context.Context, tenant, channel, entity, action string) (bool, error) {
+	var decision struct{ Allowed *bool }
+	check := fields{"subjectId": entity, modelField: channelModel, "id": channel, "action": action, "tenantId": tenant}
+	if err := s.gql(ctx, "authzCheck", `mutation($i:AuthzCheckInput!){authzCheck(input:$i){allowed}}`, fields{"i": check}, &decision); err != nil {
+		return false, err
+	}
+	if decision.Allowed == nil {
+		return false, errors.New("missing channel decision")
+	}
+
+	return *decision.Allowed, nil
+}
+
+// SetParticipant changes the channel's set only if necessary, including
+// when a previous appMembers mutation committed but the reply was lost.
+func (s *Session) SetParticipant(ctx context.Context, tenant, channel, entity string, assigned bool) error {
+	allowed, err := s.Allowed(ctx, tenant, channel, entity, "publish")
 	if err != nil {
-		return nil, fmt.Errorf("create graphql request: %w", err)
+		return err
+	}
+	if allowed != assigned {
+		input := fields{tenantField: tenant, modelField: channelModel, "id": channel, "field": "participants", "member": entity, "remove": !assigned}
+		if err := s.mutate(ctx, "appMembers", `mutation($i:JSON!){appMembers(input:$i)}`, fields{"i": input}); err != nil {
+			return err
+		}
+	}
+	for _, action := range []string{"publish", "subscribe"} {
+		ok, err := s.Allowed(ctx, tenant, channel, entity, action)
+		if err != nil {
+			return err
+		}
+		if ok != assigned {
+			return fmt.Errorf("unexpected channel decision for %s", action)
+		}
+	}
+
+	return nil
+}
+
+func (s *Session) DeleteChannel(ctx context.Context, tenant, id string) error {
+	return s.mutate(ctx, "appDelete", `mutation($i:JSON!){appDelete(input:$i)}`, fields{"i": fields{tenantField: tenant, modelField: channelModel, "id": id}})
+}
+
+func (s *Session) DeleteEntity(ctx context.Context, id string) error {
+	return s.mutate(ctx, "deleteEntity", `mutation($id:ID!){deleteEntity(id:$id)}`, fields{"id": id})
+}
+
+type SharedKey struct {
+	CredentialID string
+	Key          string
+}
+
+func (s *Session) ActiveKeys(ctx context.Context, entity string) ([]string, error) {
+	var credentials page
+	if err := s.gql(ctx, "credentials", `query($id:ID!){credentials(entityId:$id){items{id kind status}}}`, fields{"id": entity}, &credentials); err != nil {
+		return nil, err
+	}
+	if credentials.Items == nil {
+		return nil, errors.New("missing credential list")
+	}
+	var ids []string
+	for _, c := range credentials.Items {
+		if c.Kind == "shared_key" && c.Status == active {
+			if uuid.Validate(c.ID) != nil {
+				return nil, errors.New("invalid credential id")
+			}
+			ids = append(ids, c.ID)
+		}
+	}
+
+	return ids, nil
+}
+
+// SharedKey recovers a known key by credential ID. An empty ID explicitly
+// requests issuance. These keys are used only as MQTT passwords.
+func (s *Session) SharedKey(ctx context.Context, entity, id string) (SharedKey, error) {
+	var key SharedKey
+	var err error
+	if id == "" {
+		err = s.gql(ctx, "createSharedKey", `mutation($id:ID!){createSharedKey(entityId:$id,input:{description:"Propeller MQTT"}){credentialId key}}`, fields{"id": entity}, &key)
+	} else {
+		err = s.gql(ctx, "revealSharedKey", `mutation($id:ID!,$cid:ID!){revealSharedKey(entityId:$id,credentialId:$cid){credentialId key}}`, fields{"id": entity, "cid": id}, &key)
+	}
+	if err != nil {
+		return SharedKey{}, err
+	}
+	if key.Key == "" || uuid.Validate(key.CredentialID) != nil || (id != "" && key.CredentialID != id) {
+		return SharedKey{}, errors.New("invalid shared key response")
+	}
+
+	return key, nil
+}
+
+func (s *Session) Revoke(ctx context.Context, entity, id string) error {
+	return s.mutate(ctx, "revokeCredential", `mutation($id:ID!,$cid:ID!){revokeCredential(entityId:$id,credentialId:$cid)}`, fields{"id": entity, "cid": id})
+}
+
+func (s *Session) post(ctx context.Context, path string, payload, out any) error {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.url+path, bytes.NewReader(body))
+	if err != nil {
+		return errors.New("invalid Atom URL")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	if s.token != "" {
+		req.Header.Set("Authorization", "Bearer "+s.token)
 	}
-
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("graphql request: %w", err)
+		return errors.New("failed to connect to Atom")
 	}
 	defer resp.Body.Close()
-
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read graphql response: %w", err)
-	}
-
+	// Neither HTTP nor GraphQL error text is safe to print. Servers may
+	// reflect variables, including keys and the login secret.
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("graphql request failed with status %d: %s", resp.StatusCode, string(raw))
+		return fmt.Errorf("unexpected Atom HTTP status %d", resp.StatusCode)
+	}
+	if json.NewDecoder(resp.Body).Decode(out) != nil {
+		return errors.New("invalid Atom response")
 	}
 
-	var gqlResp graphQLResponse
-	if err := json.Unmarshal(raw, &gqlResp); err != nil {
-		return nil, fmt.Errorf("unmarshal graphql response: %w", err)
-	}
-
-	if len(gqlResp.Errors) > 0 {
-		msgs := make([]string, 0, len(gqlResp.Errors))
-		for _, e := range gqlResp.Errors {
-			msgs = append(msgs, e.Message)
-		}
-
-		return nil, fmt.Errorf("graphql error: %v", msgs)
-	}
-
-	return gqlResp.Data, nil
+	return nil
 }
 
-func (s *sdk) findActionIDs(ctx context.Context, token string, names ...string) (map[string]string, error) {
-	s.mu.RLock()
-	allCached := true
-	for _, n := range names {
-		if _, ok := s.actionIDs[n]; !ok {
-			allCached = false
-
-			break
+func (s *Session) gql(ctx context.Context, op, query string, vars fields, out any) error {
+	var response struct {
+		Data   map[string]json.RawMessage
+		Errors []struct{ Extensions struct{ Code string } }
+	}
+	if err := s.post(ctx, "/graphql", fields{"query": query, "variables": vars}, &response); err != nil {
+		return fmt.Errorf("%s: %w", op, err)
+	}
+	if len(response.Errors) != 0 {
+		switch code := response.Errors[0].Extensions.Code; code {
+		case "BAD_REQUEST", "CONFLICT", "FORBIDDEN", "UNAUTHORIZED", "NOT_FOUND":
+			return fmt.Errorf("request to Atom %s failed (%s)", op, code)
+		default:
+			return fmt.Errorf("request to Atom %s failed", op)
 		}
 	}
-	if allCached {
-		result := make(map[string]string, len(s.actionIDs))
-		maps.Copy(result, s.actionIDs)
-		s.mu.RUnlock()
-
-		return result, nil
-	}
-	s.mu.RUnlock()
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	allCached = true
-	for _, n := range names {
-		if _, ok := s.actionIDs[n]; !ok {
-			allCached = false
-
-			break
-		}
-	}
-	if allCached {
-		result := make(map[string]string, len(s.actionIDs))
-		maps.Copy(result, s.actionIDs)
-
-		return result, nil
+	data := response.Data[op]
+	if len(data) == 0 || string(data) == "null" || json.Unmarshal(data, out) != nil {
+		return fmt.Errorf("invalid Atom %s response", op)
 	}
 
-	data, err := s.gql(ctx, actionsQuery, nil, token)
-	if err != nil {
-		return nil, fmt.Errorf("query actions: %w", err)
+	return nil
+}
+
+func (s *Session) mutate(ctx context.Context, op, query string, vars fields) error {
+	var ok bool
+	if err := s.gql(ctx, op, query, vars, &ok); err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("request to Atom %s refused", op)
 	}
 
-	var actions struct {
-		Items []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"items"`
-	}
-	if err := json.Unmarshal(data["actions"], &actions); err != nil {
-		return nil, fmt.Errorf("unmarshal actions response: %w", err)
-	}
-
-	for _, a := range actions.Items {
-		if a.ID != "" && a.Name != "" {
-			s.actionIDs[a.Name] = a.ID
-		}
-	}
-
-	for _, n := range names {
-		if _, ok := s.actionIDs[n]; !ok {
-			return nil, fmt.Errorf("action %q not found on server", n)
-		}
-	}
-
-	result := make(map[string]string, len(s.actionIDs))
-	maps.Copy(result, s.actionIDs)
-
-	return result, nil
+	return nil
 }

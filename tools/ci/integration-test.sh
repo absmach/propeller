@@ -317,41 +317,24 @@ fi
 # 2. Start the base services (Atom, FluxMQ, Nginx) and wait for Atom
 # ---------------------------------------------------------------------------
 
+# Use the host owner's UID to read only the per-service 0600 credentials.
+# Keep the inventory with the test database so interrupted runs can resume.
+export PROPELLER_UID="$(id -u)" PROPELLER_GID="$(id -g)"
+export PROPELLER_CONFIG_DIR="${PROPELLER_CONFIG_DIR:-$REPO_ROOT/docker/.propeller-ci.toml.d}"
+export PROPELLER_TENANT_NAME="${CI_TENANT_NAME:-propeller-ci}"
+export CI_ATOM_URL="$ATOM_URL"
+log "Preparing Atom V2"
+bash tools/ci/build-atom-v2.sh
 log "Starting base services"
 make start-base
-wait_for_url "atom" "${ATOM_URL}/health" 240
+wait_for_url "atom" "${ATOM_URL}/health/ready" 240
 
 # ---------------------------------------------------------------------------
-# 3. Provision Atom resources (tenant, entities, channel) -> config.toml
+# 3. Provision the V2 app and issue separate credentials for each service
 # ---------------------------------------------------------------------------
 
-log "Provisioning"
-# Admin credentials come from docker/.env, the single source of truth.
-ATOM_SECRET="$(sed -n 's/^ATOM_ADMIN_SECRET=//p' docker/.env | tail -1)"
-[ -n "$ATOM_SECRET" ] || fail "could not read ATOM_ADMIN_SECRET from docker/.env"
-
-# Start clean: a stale config.toml from a previous local run would mask a
-# failed provisioning.
-CONFIG=config.toml
-rm -f "$CONFIG" docker/config.toml
-
-PROPELLER_ATOM_IDENTIFIER="${CI_ATOM_IDENTIFIER:-admin}" \
-PROPELLER_ATOM_SECRET="${CI_ATOM_SECRET:-$ATOM_SECRET}" \
-PROPELLER_TENANT_NAME="${CI_TENANT_NAME:-propeller-ci}" \
-PROPELLER_PROPLET_COUNT=1 \
-    ./build/cli provision
-
-# The compose file bind-mounts ./docker/config.toml, so copy it there.
-[ -f "$CONFIG" ] || fail "provision did not produce $CONFIG"
-
-for section in manager proplet proxy; do
-    grep -q "^\[${section}\]$" "$CONFIG" || fail "config.toml is missing the [$section] section"
-done
-# One non-empty api_key per service identity.
-api_keys="$(grep -c '^api_key = "[^"]\+"' "$CONFIG" || true)"
-assert_eq "config.toml api_key count" "3" "$api_keys"
-
-cp "$CONFIG" docker/config.toml
+log "Provisioning Atom V2 service accounts and control channel"
+bash tools/ci/provision-v2.sh
 
 # ---------------------------------------------------------------------------
 # 4. Start Propeller and wait for the proplet to register

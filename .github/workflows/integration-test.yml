@@ -15,7 +15,8 @@ jobs:
   integration-test:
     name: Provision, deploy addition example, verify result
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # A cold run builds the pinned Atom V2 image as well as Propeller.
+    timeout-minutes: 90
 
     steps:
       - name: Checkout Code

@@ -32,3 +32,8 @@ proplet/target/CACHEDIR.TAG
 
 # Hal
 hal
+
+# Private Atom provisioning files
+**/*.toml.d/
+.propeller-*
+**/config.toml

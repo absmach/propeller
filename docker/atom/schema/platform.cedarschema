@@ -1,0 +1,30 @@
+// Standalone Atom identity and administration contract.
+@tenant
+entity Tenant {
+  @unique name: String,
+  admin: Role,
+  member: Role,
+  propeller: Role,
+};
+entity Platform;
+
+action "create_tenant", "manage_platform", "read_platform", "rotate_keys" appliesTo {
+  principal: [Human, Device, ServiceAccount, Workload, Application, Agent],
+  resource: [Platform],
+};
+action "check_access", "provision_pki" appliesTo {
+  principal: [Human, Device, ServiceAccount, Workload, Application, Agent],
+  resource: [Platform, Tenant],
+};
+action "manage_members", "call_endpoints" appliesTo {
+  principal: [Human, Device, ServiceAccount, Workload, Application, Agent],
+  resource: [Tenant],
+};
+action "manage_credentials" appliesTo {
+  principal: [Human, Device, ServiceAccount, Workload, Application, Agent],
+  resource: [Human, Device, ServiceAccount, Workload, Application, Agent],
+};
+action "manage_access" appliesTo {
+  principal: [Human, Device, ServiceAccount, Workload, Application, Agent],
+  resource: [Tenant],
+};
