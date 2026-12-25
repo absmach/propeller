@@ -32,7 +32,9 @@ group.Go(func() error { return r.Start(ctx) })
 Use the returned tenant list as an allowlist for the other adapters. It is a
 copy. Authenticate and authorize each operation separately, including reads,
 publication and `Dispatcher().Cancel`. Save and activate approved revisions
-through the registry. Keep a failed or paused publication intact on restart.
+through the registry. Pass `r.Catalog()` to adapters that validate pending
+actions or reconcile previous sends. Each lookup returns an independent
+copy of the deployment grant. Keep a failed or paused publication intact on restart.
 The dispatcher rechecks the deployment grant for the pinned revision, even
 on a warm worker. Its authorization callback must check current rights for
 both identities, the tenant, revision, task and worker on each placement.

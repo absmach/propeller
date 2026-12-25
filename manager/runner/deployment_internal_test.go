@@ -140,6 +140,29 @@ func TestDeployment(t *testing.T) {
 	}
 }
 
+func TestAdapterCatalogIsImmutable(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cfg, _ := fixture(t, dir, []byte("component"))
+	db := new(sql.DB)
+	store, err := execution.NewPostgresStore(db)
+	require.NoError(t, err)
+	r, err := New(db, store, save(t, dir, cfg), deny, refuse)
+	require.NoError(t, err)
+	g := cfg.Tenants[0].Approvals[0]
+	expected := g.approval(cfg.Tenants[0].ID)
+	copyOfGrant, err := r.Catalog().Lookup(t.Context(), expected.Key, g.Function.ID)
+	require.NoError(t, err)
+	copyOfGrant.Actions[0].OutputID = "other"
+	copyOfGrant.Fields["event.other"] = execution.String
+	copyOfGrant.Function.Inputs[0].Name = "other"
+	actual, err := r.Catalog().Lookup(t.Context(), expected.Key, g.Function.ID)
+	require.NoError(t, err)
+	require.Equal(t, expected, actual)
+	_, err = r.Catalog().Lookup(t.Context(), execution.Key{Tenant: "other", TriggerID: g.TriggerID}, g.Function.ID)
+	require.ErrorIs(t, err, execution.ErrUnapproved)
+}
+
 func TestDeploymentRejectsInvalidInput(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

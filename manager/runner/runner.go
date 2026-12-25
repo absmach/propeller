@@ -17,6 +17,7 @@ import (
 
 type Runner struct {
 	store      execution.Store
+	catalog    catalog
 	registry   execution.Registry
 	dispatcher *dispatch.Dispatcher
 	apply      func(context.Context, execution.Claim) error
@@ -52,7 +53,7 @@ func New(db *sql.DB, store execution.Store, deploymentPath string, authorize dis
 	}
 
 	return &Runner{
-		store: store, registry: registry, dispatcher: dispatcher,
+		store: store, catalog: d.catalog, registry: registry, dispatcher: dispatcher,
 		apply: func(ctx context.Context, c execution.Claim) error {
 			if err := current.checkAction(ctx, store, c); err != nil {
 				return err
@@ -64,8 +65,9 @@ func New(db *sql.DB, store execution.Store, deploymentPath string, authorize dis
 	}, nil
 }
 
-// Registry and Dispatcher are for trusted Manager adapters. Callers must
+// Catalog, Registry and Dispatcher are for trusted Manager adapters. Callers must
 // independently authorize each operation, including reads and cancellation.
+func (r *Runner) Catalog() execution.Catalog       { return r.catalog }
 func (r *Runner) Registry() execution.Registry     { return r.registry }
 func (r *Runner) Dispatcher() *dispatch.Dispatcher { return r.dispatcher }
 func (r *Runner) Tenants() []string                { return slices.Clone(r.tenants) }

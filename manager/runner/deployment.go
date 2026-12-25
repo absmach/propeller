@@ -10,6 +10,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -80,6 +81,14 @@ func (c catalog) Lookup(_ context.Context, key execution.Key, version string) (e
 	if !ok {
 		return execution.Approval{}, execution.ErrUnapproved
 	}
+
+	// Adapters can validate actions against this grant but must not be
+	// able to change what subsequent dispatches are allowed to do.
+	a.Function.Inputs = slices.Clone(a.Function.Inputs)
+	a.Function.AllowedImports = slices.Clone(a.Function.AllowedImports)
+	a.Actions = slices.Clone(a.Actions)
+	a.Fields = maps.Clone(a.Fields)
+	a.Secrets = maps.Clone(a.Secrets)
 
 	return a, nil
 }
