@@ -108,13 +108,6 @@ func (e *Executor) preflight(ctx context.Context, p *plan) (body []byte, duplica
 }
 
 func (e *Executor) deliver(ctx context.Context, c execution.Claim, p *plan, body []byte, duplicate bool) (execution.Delivery, error) {
-	status, err := e.registry.Status(ctx, p.Key)
-	if err != nil {
-		return execution.NotSent, err
-	}
-	if status.Lifecycle != execution.Active || (p.guard != nil && status.ActiveRevision != p.work.Revision) {
-		return execution.Refused, execution.ErrInactive
-	}
 	// Grants can change while BeginAction waits on the store. Check the
 	// current catalog, actor, runner and writer again for either destination.
 	if err := e.review(ctx, p.snapshot); err != nil {
@@ -123,6 +116,18 @@ func (e *Executor) deliver(ctx context.Context, c execution.Claim, p *plan, body
 	access, err := e.authority.AuthorizeAction(ctx, p.work.Run)
 	if err != nil {
 		return authorizationFailure(err)
+	}
+	// A source hold or expired lease can make a trigger ineligible while
+	// its operator lifecycle is still active. Check after the remote grants.
+	active, err := e.registry.Active(ctx, p.Key)
+	if errors.Is(err, execution.ErrInactive) || errors.Is(err, execution.ErrNotFound) {
+		return execution.Refused, execution.ErrInactive
+	}
+	if err != nil {
+		return execution.NotSent, err
+	}
+	if p.guard != nil && active.Trigger.Revision != p.work.Revision {
+		return execution.Refused, execution.ErrInactive
 	}
 	if duplicate {
 		return execution.Confirmed, nil
