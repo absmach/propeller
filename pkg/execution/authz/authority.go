@@ -278,6 +278,27 @@ func (a *Authority) AuthorizeInput(ctx context.Context, trigger execution.Trigge
 	return err
 }
 
+// AuthorizeBackgroundDispatch binds an unprivileged queue loop to the
+// persisted tenant for one placement check. A caller context is rejected.
+func (a *Authority) AuthorizeBackgroundDispatch(ctx context.Context, run execution.Run, worker string) error {
+	bg, err := a.Background(ctx, run.Tenant)
+	if err != nil {
+		return dispatchDecision(err)
+	}
+
+	return a.AuthorizeDispatch(bg, run, worker)
+}
+
+// Only an indeterminate authority lookup may defer a placement. Preserve the
+// reason for callers and signal the dispatcher's bounded pre-send retry.
+func dispatchDecision(err error) error {
+	if errors.Is(err, ErrUnavailable) {
+		return errors.Join(ErrUnavailable, execution.ErrNotReady)
+	}
+
+	return err
+}
+
 // AuthorizeDispatch implements dispatch.Authorize. The registry and dispatcher
 // independently verify the pinned revision, digest and worker's mTLS identity.
 func (a *Authority) AuthorizeDispatch(ctx context.Context, run execution.Run, worker string) error {
@@ -289,7 +310,7 @@ func (a *Authority) AuthorizeDispatch(ctx context.Context, run execution.Run, wo
 	}
 	_, err := a.execute(ctx, k, run, worker, "")
 
-	return err
+	return dispatchDecision(err)
 }
 
 // AuthorizeAction checks continuing invocation rights, both identities on

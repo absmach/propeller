@@ -324,7 +324,7 @@ func executionAuthority(ctx context.Context, server *pkgserver.Config, file stri
 	if server.Host == "localhost" {
 		server.Host = "127.0.0.1"
 	}
-	ip, err := netip.ParseAddr(server.Host)
+	ip, err := netip.ParseAddr(server.Hostname())
 	local := ip.IsLoopback()
 	if !local && (err != nil || !ip.IsPrivate() || server.CertFile == "" || server.KeyFile == "") {
 		return nil, errors.New("bind Manager administration to loopback or a private IP with TLS")
