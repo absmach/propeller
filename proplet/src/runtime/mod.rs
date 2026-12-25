@@ -1,5 +1,8 @@
 pub mod host;
 pub mod tee_runtime;
+// The authenticated dispatch adapter will call this API separately from legacy invoke.
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod triggered;
 pub mod wasmtime_runtime;
 
 use anyhow::Result;
@@ -29,6 +32,12 @@ pub struct StartConfig {
 
 #[async_trait]
 pub trait Runtime: Send + Sync {
+    /// Triggered work must never fall back to the ordinary task runtime.
+    #[allow(dead_code)]
+    fn triggered(&self) -> Result<&triggered::TriggeredRuntime, triggered::ExecutionError> {
+        Err(triggered::ExecutionError::Unsupported)
+    }
+
     async fn start_app(&self, ctx: RuntimeContext, config: StartConfig) -> Result<Vec<u8>>;
 
     async fn stop_app(&self, id: String) -> Result<()>;

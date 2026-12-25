@@ -10,6 +10,79 @@ For full documentation, see [propeller.absmach.eu/docs/proplet](https://propelle
 - **Host runtime** — delegates to an external binary via subprocess
 - **TEE runtime** — decrypts and runs encrypted WASM inside a Trusted Execution Environment
 
+## Reviewed event execution
+
+Only the in-process Wasmtime runtime supports `Runtime::triggered()`. This is a
+separate API for reviewed components. Regular start, precompile and invoke
+commands keep their existing behavior. There is no fallback to them from this
+path. The authenticated dispatch adapter owns routing, assignment, lease and
+worker pool checks. It must obtain the approved deployment independently of
+event data and bound the envelope before deserializing it.
+
+1. Deserialize `runtime::triggered::Deployment` with `tenant`, `taskId` and
+   `function` from the [reviewed contract](../pkg/execution/README.md).
+   Call `load(&deployment, bytes).await` with the exact binary component.
+   The worker verifies the SHA-256 digest, literal top-level export, ordered
+   parameter names and scalar types, single result, imports and limits. It
+   instantiates once under those limits without invoking the function.
+   The interface version is a reviewed label bound to the digest. A bare WIT
+   function like `evaluate` carries no independent version to discover.
+2. Advertise readiness only after load succeeds. `ready(&deployment)` checks
+   the full cached binding. `unload(&deployment)` removes that exact binding
+   immediately. Running calls keep the image charged against both tenant
+   and worker limits until the last reference drops.
+   A different profile for a loaded tenant/task pair fails closed. On cache
+   loss, recover the pinned version and repeat the check before dispatch.
+3. Call `invoke(&deployment, attempt_id, remaining_budget, arguments).await`
+   with the ordered JSON array of `execution.Argument` objects. Each element
+   must have a string `name`, a string `type` and a scalar `value`. The byte
+   limit includes names, types and JSON syntax. Each invocation gets a new store,
+   including fresh globals and memory, from the same compiled component.
+   The return value is a bounded JSON scalar. Supported types are finite
+   `f64`, `bool` and NUL-free `string`.
+4. A tenant's attempt IDs must be unique while active. Use
+   `cancel(&deployment, attempt_id)` for a queued or running attempt.
+   Dropping the invocation future also releases the slot. Durable deduplication
+   and rejecting stale replies remain the caller's responsibility. Report only
+   `ExecutionError::code()` on failures. No arguments, results, credentials
+   or Wasmtime errors belong in logs.
+
+The linker starts empty. The only grantable host import is the optional
+`sleep-ms: func(ms: u32)` timer, bounded by `hostCallMs`. The reference alarm
+grants no imports. WASI, preopens, environment, network, HAL, USB and secret
+parameters are unavailable regardless of ordinary Proplet settings. Fuel
+yields make guest execution interruptible, including module start functions.
+Queue time counts toward the shorter of the remaining lease and `deadlineMs`.
+A late wakeup cannot extend a host call or publish expired readiness. The
+probe must finish within both its profile deadline and the overall load timeout.
+
+| Resource | Worker | Per tenant |
+| --- | ---: | ---: |
+| Running stores, including readiness probes | 8 | 4 |
+| Queued calls | 16 | 8 |
+| Queued input bytes | 32 MiB | 16 MiB |
+| Reserved store and payload bytes | 512 MiB | 256 MiB |
+| Cached deployments | 64 | 16 |
+| Live compiled image bytes | 256 MiB | 128 MiB |
+
+The queue charges the full capacity of each input buffer, including unused
+space. Each running slot reserves the manifest's linear memory, pointer-sized
+table entries, the larger of input capacity and `inputBytes`, two additional
+input buffers and eight result buffers for JSON and string conversion.
+Growth is charged across all memories and tables in the store.
+The instance limit also caps memory and table counts. Overload returns
+`busy` once the queue fills. These are admission budgets for this runtime.
+Allow separate process headroom for Wasmtime, stacks, compilation and other
+Proplet workloads. Binary artifacts are capped at 16 MiB. Load has a 30-second
+timeout. Only one compile can run at a time. A synchronous compile that outlives
+that timeout retains the compiler permit until it finishes and cannot publish
+readiness.
+
+Run `cargo test --locked --release runtime::triggered` from this directory.
+The tests assemble binary components in memory and use the repository's
+[reference fixture](../tools/ci/evaluate/evaluate.wat) and
+[example profile](../pkg/execution/example.json) with the fixture's real digest.
+
 ## Build
 
 ```bash
