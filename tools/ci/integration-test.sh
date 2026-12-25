@@ -403,6 +403,7 @@ assert_eq "addition ran on a proplet" "true" \
 
 if [ "${CI_TEST_MANAGER_ROTATION:-0}" = 1 ]; then
     log "Rotating the test Manager credential and verifying stored task recovery"
+    rotated_worker="$(jq -er '.proplet_id' <<<"$addition_task")"
     bash tools/ci/provision-v2.sh rotate-manager
     docker compose -f docker/compose.propeller.yaml -f docker/compose.propeller.ci.yaml \
         --env-file docker/.env up -d --force-recreate --no-deps manager
@@ -410,6 +411,20 @@ if [ "${CI_TEST_MANAGER_ROTATION:-0}" = 1 ]; then
     wait_for_log_contains propeller-manager "Subscribe to MQTT topic completed successfully" \
         "manager subscribed after rotation"
     assert_result "restored addition" "$EXPECTED_ADDITION" "$(json "${MANAGER_URL}/tasks/${addition_id}")"
+    # A persisted heartbeat can already be stale when the Manager returns.
+    # Confirm a new one over the rotated connection before another dispatch.
+    previous_heartbeat="$(json -f "${MANAGER_URL}/proplets" |
+        jq -er --arg id "$rotated_worker" '[.proplets[]? | select(.id == $id) | .last_alive_at][0] // "none"')"
+    heartbeat_deadline=$((SECONDS + 45))
+    until curl -fsS --max-time 3 "${MANAGER_URL}/proplets" |
+        jq -e --arg id "$rotated_worker" --arg previous "$previous_heartbeat" '
+            any(.proplets[]?; .id == $id and .alive == true and
+                (.last_alive_at | type == "string" and . != $previous))
+        ' >/dev/null; do
+        (( SECONDS < heartbeat_deadline )) || fail "no fresh heartbeat after Manager rotation"
+        sleep 1
+    done
+    pass "Manager received a fresh heartbeat after rotation"
     assert_log_clean propeller-manager
 fi
 
