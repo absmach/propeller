@@ -1,0 +1,49 @@
+{
+  "request": {
+    "version": 1,
+    "requestId": "7fdede30-3666-4cbd-b3a1-fea0cff0ff14",
+    "method": "invoke",
+    "workerId": "worker-a",
+    "deployment": {
+      "tenant": "warehouse-a",
+      "taskId": "25d00500-f645-4629-a741-380b7d028da9",
+      "function": {
+        "id": "threshold-v3",
+        "digest": "sha256:fc857a493a708bba3ca3cf68a26fd3ade8d91dbb6c07b0a65ddfbb340aa73511",
+        "export": "evaluate",
+        "interfaceVersion": "threshold@1.0.0",
+        "inputs": [
+          {
+            "name": "reading",
+            "type": "f64"
+          },
+          {
+            "name": "limit",
+            "type": "f64"
+          }
+        ],
+        "result": "bool",
+        "allowedImports": [],
+        "pool": "reviewed",
+        "limits": {
+          "deadlineMs": 2000,
+          "hostCallMs": 100,
+          "memoryBytes": 16777216,
+          "tableElements": 1024,
+          "instances": 4,
+          "inputBytes": 4096,
+          "resultBytes": 64
+        }
+      }
+    },
+    "attempt": {
+      "runId": "a33298fb-8051-4189-8545-f814b6388e2a",
+      "attemptId": "c96d2d1e-bf22-4fb2-8f10-e713632aa11d",
+      "generation": 3,
+      "budgetMs": 1500,
+      "expiresAtMs": 1850000000000,
+      "traceId": "trace-1"
+    }
+  },
+  "status": "completed"
+}
