@@ -251,6 +251,26 @@ func TestFencedSelectionAndRevocation(t *testing.T) {
 	require.EqualValues(t, 3, query(t, db, "SELECT count(*) FROM execution_runs"))
 }
 
+func TestAtomHoldAndRecovery(t *testing.T) {
+	t.Parallel()
+	ctx, db, c := t.Context(), database(t), config()
+	// Registry-only test databases may not yet have the Atom source migration.
+	_, err := db.ExecContext(ctx, "ALTER TABLE execution_triggers ADD COLUMN IF NOT EXISTS atom_until TIMESTAMPTZ")
+	require.NoError(t, err)
+	s := fixture(t, c)
+	publish(t, db, s, 0)
+	m := reader(t, c, db, &gate{})
+	require.NoError(t, m.process(ctx, delivery(c, 0)))
+	_, err = db.ExecContext(ctx, "UPDATE execution_triggers SET atom_until='-infinity'")
+	require.NoError(t, err)
+	require.NoError(t, m.process(ctx, delivery(c, 1)))
+	require.EqualValues(t, 1, query(t, db, "SELECT count(*) FROM execution_runs"))
+	_, err = db.ExecContext(ctx, "UPDATE execution_triggers SET atom_until=now()+interval '10 minutes'")
+	require.NoError(t, err)
+	require.NoError(t, m.process(ctx, delivery(c, 2)))
+	require.EqualValues(t, 2, query(t, db, "SELECT count(*) FROM execution_runs"))
+}
+
 func TestBoundedFanOutAndStateOrder(t *testing.T) {
 	t.Parallel()
 	ctx, db, c := t.Context(), database(t), config()

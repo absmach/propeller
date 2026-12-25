@@ -133,12 +133,15 @@ func (m *Manager) refresh(ctx context.Context, epoch int64) error {
 	}
 	c := m.cfg
 	// The optional Atom validity deadline is absent on registry-only installs.
+	// Exclude held rows before scanning. PostgreSQL represents a source hold
+	// as -infinity, which cannot be scanned into a Go time.Time.
 	rows, err := m.db.QueryContext(ctx, `SELECT f.manifest,v.definition,v.task_id,
         (to_jsonb(t)->>'atom_until')::timestamptz
         FROM execution_triggers t JOIN execution_trigger_versions v
         ON (t.tenant,t.trigger_id,t.active_revision)=(v.tenant,v.trigger_id,v.revision)
         JOIN execution_functions f ON (v.tenant,v.function_version)=(f.tenant,f.version)
         WHERE t.tenant=$1 AND t.lifecycle='active' AND v.verified
+        AND COALESCE((to_jsonb(t)->>'atom_until')::timestamptz > statement_timestamp(), true)
         AND v.definition->'source'->>'type'='stream'
         AND v.definition->'source'->>'binding'=$2 AND v.definition->'source'->>'channel'=$3
         ORDER BY t.trigger_id COLLATE "C" LIMIT $4`, c.Tenant, c.Binding, c.Channel, execution.MaxCandidates+1)
