@@ -1,0 +1,280 @@
+package streamsource
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/absmach/propeller/pkg/execution"
+	"github.com/google/uuid"
+	amqp "github.com/rabbitmq/amqp091-go"
+	"github.com/stretchr/testify/require"
+)
+
+func TestSharedQueueExactRoutes(t *testing.T) {
+	t.Parallel()
+	for _, order := range []string{"accept-first", "reject-first"} {
+		t.Run(order, func(t *testing.T) {
+			t.Parallel()
+			ctx, db, c := t.Context(), database(t), config()
+			publish(t, db, fixture(t, c), 0)
+			other := c
+			other.Group, other.Subtopic, other.StateKey = "second", "sensors/second", "another"
+			a, b := reader(t, c, db, &gate{}), reader(t, other, db, &gate{})
+			d := delivery(c, 0)
+			d.Headers["group-id"] = other.group()
+			if order == "reject-first" {
+				require.NoError(t, b.process(ctx, d))
+			}
+			require.NoError(t, a.process(ctx, delivery(c, 0)))
+			require.NoError(t, b.process(ctx, d))
+			require.Equal(t, "route", (<-b.Decisions()).Reason)
+			require.NoError(t, b.process(ctx, d))
+			require.EqualValues(t, 1, query(t, db, "SELECT count(*) FROM execution_stream_rejections"))
+			require.NoError(t, b.process(ctx, delivery(other, 1)))
+			require.EqualValues(t, 2, b.Status().NextOffset)
+			require.EqualValues(t, 2, query(t, db, "SELECT count(*) FROM execution_runs"))
+			d.Body = []byte(`{"temperature":1}`)
+			require.ErrorIs(t, b.process(ctx, d), execution.ErrReceiptConflict)
+			changed := delivery(c, 0)
+			changed.Headers["x-source-topic"] = delivery(other, 0).Headers["x-source-topic"]
+			require.ErrorIs(t, a.process(ctx, changed), execution.ErrReceiptConflict)
+		})
+	}
+}
+
+func TestRetryRespectsStreamPolicy(t *testing.T) {
+	t.Parallel()
+	for _, constraint := range []string{"state-key", "tenant-budget"} {
+		t.Run(constraint, func(t *testing.T) {
+			t.Parallel()
+			ctx, db, c := t.Context(), database(t), config()
+			if constraint == "state-key" {
+				c.StateKey = "sequence"
+			} else {
+				c.MaxPending = 1
+				c.MaxFanOut = 1
+			}
+			publish(t, db, fixture(t, c), 0)
+			m := reader(t, c, db, &gate{})
+			store, err := execution.NewPostgresStore(db)
+			require.NoError(t, err)
+			require.NoError(t, m.process(ctx, delivery(c, 0)))
+			claims, err := store.Claim(ctx, c.Tenant, 2, time.Minute)
+			require.NoError(t, err)
+			require.Len(t, claims, 1)
+			old := claims[0]
+			require.NoError(t, store.Fail(ctx, old.Token, execution.Assignment{}, execution.Rejected))
+			require.NoError(t, m.process(ctx, delivery(c, 1)))
+			err = store.Retry(ctx, old.RunID, old.Generation)
+			require.ErrorIs(t, err, execution.ErrStreamCapacity)
+			require.ErrorIs(t, err, execution.ErrConflict)
+			require.EqualValues(t, 1, query(t, db, "SELECT sum(open_runs) FROM execution_receipts"))
+			claims, err = store.Claim(ctx, c.Tenant, 2, time.Minute)
+			require.NoError(t, err)
+			require.Len(t, claims, 1)
+			require.NotEqual(t, old.RunID, claims[0].RunID)
+			require.NoError(t, store.Cancel(ctx, claims[0].RunID, claims[0].Generation))
+			require.NoError(t, store.Retry(ctx, old.RunID, old.Generation))
+			claims, err = store.Claim(ctx, c.Tenant, 2, time.Minute)
+			require.NoError(t, err)
+			require.Len(t, claims, 1)
+			require.Equal(t, old.RunID, claims[0].RunID)
+		})
+	}
+}
+
+type admissionGate struct {
+	*gate
+
+	check func(execution.Trigger) error
+}
+
+func (g *admissionGate) AuthorizeInput(_ context.Context, t execution.Trigger, _ execution.Input) error {
+	g.inputs++
+
+	return g.check(t)
+}
+
+func TestReplayValidatesOriginalReceipt(t *testing.T) {
+	t.Parallel()
+	ctx, db, c := t.Context(), database(t), config()
+	c.MaxFanOut = 1
+	s := fixture(t, c)
+	_, gen := publish(t, db, s, 0)
+	live := reader(t, c, db, &gate{})
+	require.NoError(t, live.process(ctx, delivery(c, 0)))
+	s.Trigger.Revision++
+	publish(t, db, s, gen)
+	s.Trigger.TriggerID = "other"
+	publish(t, db, s, 0)
+	c.Group = "another"
+	m := reader(t, c, db, &gate{})
+	for _, change := range []func(*amqp.Delivery){
+		func(d *amqp.Delivery) { d.Body = []byte(`{"unit":"C","temperature":"bad"}`) },
+		func(d *amqp.Delivery) { d.Body = []byte("not JSON") },
+		func(d *amqp.Delivery) { d.Headers["external_id"] = uuid.NewString() },
+		func(d *amqp.Delivery) { d.Headers["x-stream-timestamp"] = int64(1700000000000) },
+		func(d *amqp.Delivery) { d.Headers["x-source-topic"] = "m/other/c/other/sensors/test" },
+		func(d *amqp.Delivery) { d.Headers["_flux.trace_id"] = "1234567890abcdef1234567890abcdef" },
+		func(d *amqp.Delivery) { d.Headers["protocol"] = "http" },
+	} {
+		bad := delivery(c, 0)
+		change(&bad)
+		require.ErrorIs(t, m.process(ctx, bad), execution.ErrReceiptConflict)
+		require.Zero(t, m.Status().NextOffset)
+		bad.Headers["group-id"] = live.cfg.group()
+		require.ErrorIs(t, live.process(ctx, bad), execution.ErrReceiptConflict)
+	}
+	gate := &admissionGate{gate: &gate{}}
+	m.authority = gate
+	gate.check = func(trigger execution.Trigger) error {
+		require.Equal(t, "reading", trigger.TriggerID)
+		require.EqualValues(t, 7, trigger.Revision)
+
+		return execution.ErrUnapproved
+	}
+	require.ErrorIs(t, m.process(ctx, delivery(c, 0)), execution.ErrUnapproved)
+	require.Zero(t, m.Status().NextOffset)
+	gate.check = func(execution.Trigger) error { return nil }
+	require.NoError(t, m.process(ctx, delivery(c, 0)))
+	require.Equal(t, 2, gate.inputs)
+	require.EqualValues(t, 1, m.Status().Replayed)
+	require.EqualValues(t, 1, m.Status().NextOffset)
+	require.EqualValues(t, 1, query(t, db, "SELECT count(*) FROM execution_runs"))
+	require.Zero(t, query(t, db, "SELECT count(*) FROM execution_stream_rejections"))
+	require.ErrorIs(t, m.process(ctx, delivery(c, 1)), ErrFanOut)
+}
+
+func TestLeaseRenewalAndLocalReselection(t *testing.T) {
+	t.Parallel()
+	ctx, db, c := t.Context(), database(t), config()
+	_, err := db.ExecContext(ctx, "ALTER TABLE execution_triggers ADD COLUMN IF NOT EXISTS atom_until TIMESTAMPTZ")
+	require.NoError(t, err)
+	s := fixture(t, c)
+	registry, gen := publish(t, db, s, 0)
+	other := fixture(t, c)
+	other.Trigger.TriggerID = "another"
+	other.Trigger.Source.Binding = "unrelated"
+	publish(t, db, other, 0)
+	_, err = db.ExecContext(ctx, "UPDATE execution_triggers SET atom_until=clock_timestamp()+interval '10 minutes' WHERE trigger_id='another'")
+	require.NoError(t, err)
+	g := &admissionGate{gate: &gate{}}
+	m := reader(t, c, db, g.gate)
+	m.authority = g
+	g.check = func(execution.Trigger) error {
+		_, err := db.ExecContext(ctx, "UPDATE execution_triggers SET atom_until=atom_until+interval '1 minute' WHERE trigger_id='another'")
+
+		return err
+	}
+	require.NoError(t, m.process(ctx, delivery(c, 0)))
+	require.Equal(t, 1, g.inputs)
+	g.check = func(execution.Trigger) error {
+		_, err := registry.SetLifecycle(ctx, s.Trigger.Key, gen, execution.Paused)
+
+		return err
+	}
+	require.NoError(t, m.process(ctx, delivery(c, 1)))
+	require.EqualValues(t, 2, m.Status().NextOffset)
+	require.EqualValues(t, 1, query(t, db, "SELECT count(*) FROM execution_runs"))
+	require.Zero(t, m.Status().Retries)
+}
+
+func TestLeaseExpiryFence(t *testing.T) {
+	t.Parallel()
+	ctx, db, c := t.Context(), database(t), config()
+	_, err := db.ExecContext(ctx, "ALTER TABLE execution_triggers ADD COLUMN IF NOT EXISTS atom_until TIMESTAMPTZ")
+	require.NoError(t, err)
+	publish(t, db, fixture(t, c), 0)
+	m := reader(t, c, db, &gate{})
+	_, err = db.ExecContext(ctx, "UPDATE execution_triggers SET atom_until=clock_timestamp()+interval '500 milliseconds'")
+	require.NoError(t, err)
+	var pending event
+	require.NoError(t, m.prepare(ctx, &pending, delivery(c, 0)))
+	require.Len(t, pending.matches, 1)
+	_, err = db.ExecContext(ctx, "SELECT pg_sleep(0.51)")
+	require.NoError(t, err)
+	_, _, err = m.commit(ctx, &pending)
+	require.ErrorIs(t, err, errChanged)
+	require.Zero(t, query(t, db, "SELECT count(*) FROM execution_receipts"))
+	require.NoError(t, m.process(ctx, delivery(c, 0)))
+	require.Zero(t, query(t, db, "SELECT count(*) FROM execution_runs"))
+}
+
+func TestRenewalBecomesVisibleAfterSelection(t *testing.T) {
+	t.Parallel()
+	ctx, db, c := t.Context(), database(t), config()
+	_, err := db.ExecContext(ctx, "ALTER TABLE execution_triggers ADD COLUMN IF NOT EXISTS atom_until TIMESTAMPTZ")
+	require.NoError(t, err)
+	publish(t, db, fixture(t, c), 0)
+	m := reader(t, c, db, &gate{})
+	_, err = db.ExecContext(ctx, "UPDATE execution_triggers SET atom_until=clock_timestamp()+interval '500 milliseconds'")
+	require.NoError(t, err)
+	// Hold an uncommitted renewal past the visible lease deadline. Its
+	// invalidation trigger already classified it as a simple extension.
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.ExecContext(ctx, "UPDATE execution_triggers SET atom_until=atom_until+interval '1 minute'")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, "SELECT pg_sleep(0.51)")
+	require.NoError(t, err)
+	var pending event
+	require.NoError(t, m.prepare(ctx, &pending, delivery(c, 0)))
+	require.Empty(t, pending.matches)
+	require.NoError(t, tx.Commit())
+	_, _, err = m.commit(ctx, &pending)
+	require.ErrorIs(t, err, errChanged)
+	require.Zero(t, query(t, db, "SELECT count(*) FROM execution_receipts"))
+	require.NoError(t, m.process(ctx, delivery(c, 0)))
+	require.EqualValues(t, 1, query(t, db, "SELECT count(*) FROM execution_runs"))
+}
+
+func TestRejectingLeaseExpiresBeforeCommit(t *testing.T) {
+	t.Parallel()
+	ctx, db, c := t.Context(), database(t), config()
+	_, err := db.ExecContext(ctx, "ALTER TABLE execution_triggers ADD COLUMN IF NOT EXISTS atom_until TIMESTAMPTZ")
+	require.NoError(t, err)
+	strict := fixture(t, c)
+	strict.Trigger.TriggerID = "extra"
+	strict.Trigger.Inputs["limit"] = execution.Mapping{From: "event.limit"}
+	publish(t, db, strict, 0)
+	publish(t, db, fixture(t, c), 0)
+	m := reader(t, c, db, &gate{})
+	_, err = db.ExecContext(ctx, "UPDATE execution_triggers SET atom_until=clock_timestamp()+interval '500 milliseconds' WHERE trigger_id='extra'")
+	require.NoError(t, err)
+	var pending event
+	require.NoError(t, m.prepare(ctx, &pending, delivery(c, 0)))
+	require.Equal(t, "payload", pending.reason)
+	_, err = db.ExecContext(ctx, "SELECT pg_sleep(0.51)")
+	require.NoError(t, err)
+	_, _, err = m.commit(ctx, &pending)
+	require.ErrorIs(t, err, errChanged)
+	require.Zero(t, query(t, db, "SELECT count(*) FROM execution_stream_rejections"))
+	require.NoError(t, m.process(ctx, delivery(c, 0)))
+	require.Equal(t, []Match{{TriggerID: "reading", Revision: 7}}, (<-m.Decisions()).Matches)
+	require.EqualValues(t, 1, query(t, db, "SELECT count(*) FROM execution_runs"))
+}
+
+func TestConcurrentAdmissionAndRejectionIdentity(t *testing.T) {
+	t.Parallel()
+	ctx, db, c := t.Context(), database(t), config()
+	publish(t, db, fixture(t, c), 0)
+	first, second := reader(t, c, db, &gate{}), reader(t, c, db, &gate{})
+	done := make(chan error, 2)
+	for _, m := range []*Manager{first, second} {
+		go func() { done <- m.process(ctx, delivery(c, 0)) }()
+	}
+	require.NoError(t, <-done)
+	require.NoError(t, <-done)
+	require.EqualValues(t, 1, query(t, db, "SELECT count(*) FROM execution_runs"))
+	require.EqualValues(t, 1, first.Status().Replayed+second.Status().Replayed)
+	third := reader(t, c, db, &gate{})
+	bad := delivery(c, 1)
+	bad.Body = []byte("malformed")
+	require.NoError(t, third.process(ctx, bad))
+	require.Equal(t, "fixture-v1:application:0:1", (<-third.Decisions()).EventID)
+	require.NoError(t, third.process(ctx, bad))
+	require.EqualValues(t, 1, third.Status().Replayed)
+	require.EqualValues(t, 1, query(t, db, "SELECT count(*) FROM execution_stream_rejections"))
+}

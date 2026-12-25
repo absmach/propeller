@@ -46,11 +46,28 @@ func (s *PostgresStore) Cancel(ctx context.Context, id RunID, generation int64) 
 func (s *PostgresStore) Retry(ctx context.Context, id RunID, generation int64) error {
 	return s.transact(ctx, func(tx *sql.Tx) error {
 		// Lock the parent before reopening a closed group, in cleanup order.
-		err := changed(tx.ExecContext(ctx, `UPDATE execution_receipts SET open_runs = open_runs + 1, purge_after = NULL
+		var receipt uuid.UUID
+		var source string
+		err := tx.QueryRowContext(ctx, `UPDATE execution_receipts SET open_runs = open_runs + 1, purge_after = NULL
 			WHERE tenant = $1 AND receipt_id = (SELECT receipt_id FROM execution_runs
-				WHERE tenant = $1 AND run_id = $2 AND generation = $3 AND state = 'failed')`, id.Tenant, id.ID, generation))
+				WHERE tenant = $1 AND run_id = $2 AND generation = $3 AND state = 'failed')
+			RETURNING receipt_id, source_type`, id.Tenant, id.ID, generation).Scan(&receipt, &source)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrConflict
+		}
 		if err != nil {
 			return err
+		}
+		if source == "stream" {
+			if err := CheckStreamCapacity(ctx, tx, id.Tenant, receipt); err != nil {
+				if errors.Is(err, ErrStreamCapacity) {
+					// A busy ordering key or full backlog conflicts with
+					// this retry. Preserve the specific cause for callers.
+					return errors.Join(ErrConflict, err)
+				}
+
+				return err
+			}
 		}
 		err = changed(tx.ExecContext(ctx, `UPDATE execution_runs SET tries = 0, reason = '',
 			due_at = clock_timestamp(), finished_at = NULL,
