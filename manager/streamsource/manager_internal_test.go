@@ -402,6 +402,7 @@ func TestBoundedRetryAndCancellation(t *testing.T) {
 	c.Retries = 1
 	m := newManager(c, nil, g)
 	require.ErrorIs(t, m.Start(t.Context()), ErrAuthority)
+	require.Equal(t, ErrAuthority.Error(), m.Status().LastError)
 	require.Equal(t, 2, g.batches)
 	require.EqualValues(t, 1, m.Status().Retries)
 	require.ErrorIs(t, m.Start(t.Context()), execution.ErrConflict)

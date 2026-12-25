@@ -2,11 +2,15 @@ package streamsource
 
 import (
 	"context"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/absmach/propeller/pkg/execution"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/require"
 )
@@ -221,6 +225,85 @@ func TestTransientRuleHoldsCursor(t *testing.T) {
 	require.NoError(t, m.process(ctx, delivery(c, 1)))
 	require.EqualValues(t, 4, query(t, db, "SELECT count(*) FROM execution_runs"))
 	require.EqualValues(t, 2, m.Status().NextOffset)
+}
+
+// Interleave one renewal on another connection at the statement boundary.
+// Neither the live nor shadow cursor may advance on the stale selection.
+type renewOnHoldCheck struct {
+	renew func()
+}
+
+func (r *renewOnHoldCheck) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if r.renew != nil && strings.Contains(q.SQL, "SELECT FROM execution_atom_bindings b") {
+		r.renew()
+		r.renew = nil
+	}
+
+	return ctx
+}
+
+func (*renewOnHoldCheck) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestRenewalDuringHoldCheck(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		second bool
+		shadow bool
+	}{
+		{name: "empty"},
+		{name: "partial", second: true},
+		{name: "shadow", shadow: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			db, c := database(t), config()
+			if tc.shadow {
+				c.Mode = Shadow
+			}
+			publish(t, db, fixture(t, c), 0)
+			want := 1
+			if tc.second {
+				second := fixture(t, c)
+				second.Trigger.TriggerID = "second"
+				publish(t, db, second, 0)
+				want++
+			}
+			_, err := db.ExecContext(ctx, `INSERT INTO execution_atom_bindings
+				(tenant,trigger_id,binding,model,key_field,failure)
+				VALUES ($1,'reading','settings','Rule','name','not_ready')`, c.Tenant)
+			require.NoError(t, err)
+			_, err = db.ExecContext(ctx, "UPDATE execution_triggers SET atom_until='-infinity' WHERE trigger_id='reading'")
+			require.NoError(t, err)
+
+			cfg, err := pgx.ParseConfig(os.Getenv("PROPELLER_EXECUTION_TEST_DSN"))
+			require.NoError(t, err)
+			var schema string
+			require.NoError(t, db.QueryRowContext(ctx, "SELECT current_schema()").Scan(&schema))
+			cfg.RuntimeParams["search_path"] = schema
+			tracer := &renewOnHoldCheck{renew: func() {
+				_, err := db.ExecContext(ctx, `UPDATE execution_atom_bindings SET failure='';
+					UPDATE execution_triggers SET atom_until=now()+interval '1 minute' WHERE trigger_id='reading'`)
+				require.NoError(t, err)
+			}}
+			cfg.Tracer = tracer
+			pool := stdlib.OpenDB(*cfg)
+			defer pool.Close()
+			m := reader(t, c, pool, &gate{})
+			require.NoError(t, m.process(ctx, delivery(c, 0)))
+			require.Nil(t, tracer.renew)
+			require.Len(t, (<-m.Decisions()).Matches, want)
+			require.NoError(t, m.process(ctx, delivery(c, 0)))
+			require.EqualValues(t, 1, m.Status().NextOffset)
+			if tc.shadow {
+				require.Zero(t, query(t, db, "SELECT count(*) FROM execution_receipts"))
+				want = 0
+			}
+			require.EqualValues(t, want, query(t, db, "SELECT count(*) FROM execution_runs"))
+		})
+	}
 }
 
 func TestDefinitiveRuleDecisionsReleaseCursor(t *testing.T) {

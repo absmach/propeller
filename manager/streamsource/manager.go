@@ -118,10 +118,7 @@ func (m *Manager) Start(ctx context.Context) error {
 
 			return nil
 		}
-		m.status.LastError = ErrBackpressure.Error()
-		if errors.Is(err, ErrRulePending) {
-			m.status.LastError = ErrRulePending.Error()
-		}
+		m.status.LastError = err.Error()
 		if m.status.NextOffset > before {
 			attempt = 0
 		}
@@ -311,7 +308,10 @@ func (m *Manager) process(ctx context.Context, d amqp.Delivery) error {
 			return err
 		}
 		m.mu.Lock()
-		m.status.LastError = err.Error()
+		m.status.LastError = ErrBackpressure.Error()
+		if errors.Is(err, ErrRulePending) {
+			m.status.LastError = ErrRulePending.Error()
+		}
 		m.mu.Unlock()
 		select {
 		case <-ctx.Done():

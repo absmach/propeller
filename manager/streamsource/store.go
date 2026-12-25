@@ -55,7 +55,7 @@ func (e *event) fence(ctx context.Context, tx *sql.Tx) error {
 		return errChanged
 	}
 	if expiry := e.index.firstExpiry; expiry.Valid && !expiry.Time.After(v.now) {
-		if err := e.checkHolds(ctx, tx); err != nil {
+		if err := e.checkHolds(ctx, tx, v); err != nil {
 			return err
 		}
 	}
@@ -69,17 +69,24 @@ func (e *event) fence(ctx context.Context, tx *sql.Tx) error {
 // A transient hold must not turn a reading into a permanent empty or
 // partial receipt. The failure can change while atom_until stays at
 // -infinity, so consult the current binding before moving this cursor.
-func (e *event) checkHolds(ctx context.Context, tx *sql.Tx) error {
+// Read its generation in the same statement snapshot. A renewal between
+// generation() and this query can clear the hold and restore a missing rule.
+func (e *event) checkHolds(ctx context.Context, tx *sql.Tx, v version) error {
 	src := e.input.Source
-	var waiting bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 `+activeRoute+`
+	var current, waiting bool
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(epoch,0)=$4 AND COALESCE(refresh,0)=$5,
+        EXISTS(SELECT 1 `+activeRoute+`
         AND t.atom_until <= statement_timestamp() AND EXISTS (
             SELECT FROM execution_atom_bindings b
             WHERE b.tenant=t.tenant AND b.trigger_id=t.trigger_id
             AND b.failure IN ('','unavailable','changed','not_ready')
-        ))`, e.input.Tenant, src.Binding, src.Channel).Scan(&waiting)
+        )) FROM (SELECT $1::text AS tenant) AS route LEFT JOIN execution_stream_epochs USING(tenant)`,
+		e.input.Tenant, src.Binding, src.Channel, v.epoch, v.refresh).Scan(&current, &waiting)
 	if err != nil {
 		return err
+	}
+	if !current {
+		return errChanged
 	}
 	if waiting {
 		return ErrRulePending
