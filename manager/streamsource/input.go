@@ -1,0 +1,233 @@
+package streamsource
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"math"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/absmach/propeller/pkg/execution"
+	amqp "github.com/rabbitmq/amqp091-go"
+)
+
+var (
+	ErrPosition   = errors.New("invalid stream identity or offset")
+	ErrFanOut     = errors.New("stream source exceeds configured match budget")
+	errChanged    = errors.New("stream registry changed during admission")
+	tracePattern  = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	parentPattern = regexp.MustCompile(`^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$`)
+)
+
+// A missing or ambiguous transport identity is not a poison message. There
+// is no safe cursor to advance or acknowledge in that case.
+func (c Config) offset(h amqp.Table) (int64, error) {
+	n, ok := h["x-stream-offset"].(int64)
+	if !ok || n < 0 || n == math.MaxInt64 || h["queue"] != c.Queue || h["group-id"] != c.group() ||
+		h["offset"] != strconv.FormatInt(n, 10) {
+		return 0, ErrPosition
+	}
+
+	return n, nil
+}
+
+func trace(h amqp.Table) (id, parent string, valid bool) {
+	if v, ok := h["_flux.trace_id"]; ok {
+		id, _ = v.(string)
+		if !tracePattern.MatchString(id) || strings.Trim(id, "0") == "" {
+			return "", "", false
+		}
+	}
+	if v, ok := h["_flux.traceparent"]; ok {
+		parent, _ = v.(string)
+		parts := parentPattern.FindStringSubmatch(parent)
+		if len(parts) != 3 || strings.Trim(parts[1], "0") == "" || strings.Trim(parts[2], "0") == "" || id != "" && id != parts[1] {
+			return "", "", false
+		}
+		id = parts[1]
+	}
+
+	return id, parent, true
+}
+
+type event struct {
+	input   execution.Input
+	offset  int64
+	parent  string
+	reason  string
+	matches []Match
+	epoch   int64
+	until   time.Time
+}
+
+// Never merge application fields, client_id or user properties into routing
+// metadata. Only trusted-service projection from a subscribe-only queue.
+func (m *Manager) decode(e *event, d amqp.Delivery) map[string]jsontext.Value {
+	h, c := d.Headers, m.cfg
+	actor, _ := h["external_id"].(string)
+	stamp, _ := h["x-stream-timestamp"].(int64)
+	id, parent, valid := trace(h)
+	switch {
+	case h["x-source-topic"] != "m/"+c.Tenant+"/c/"+c.Channel+"/"+c.Subtopic:
+		e.reason = "route"
+	case h["protocol"] != "mqtt" || !m.publishers[actor]:
+		e.reason = "origin"
+	case stamp <= 0 || stamp > time.Now().Add(5*time.Minute).UnixMilli() || !valid:
+		e.reason = "metadata"
+	case len(d.Body) > c.MaxBytes:
+		e.reason = "size"
+	default:
+		var fields map[string]jsontext.Value
+		if json.Unmarshal(d.Body, &fields) != nil || fields == nil {
+			e.reason = "payload"
+
+			return nil
+		}
+		e.parent = parent
+		e.input = execution.Input{
+			Tenant: c.Tenant, Source: c.source(), Actor: actor, EventTime: time.UnixMilli(stamp).UTC(),
+			EventID: fmt.Sprintf("%s:%s:0:%d", c.StreamID, c.Queue, e.offset), TraceID: id, Payload: d.Body,
+		}
+
+		return fields
+	}
+
+	return nil
+}
+
+type candidate struct {
+	execution.Snapshot
+
+	until sql.NullTime
+}
+
+// The index is scoped to this instance's exact tenant, binding and channel.
+// Epoch equality avoids scanning the registry on cache hits. The final epoch
+// fence also catches a first activation when no candidate existed before.
+type index struct {
+	epoch   int64
+	entries []candidate
+}
+
+func generation(ctx context.Context, db interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}, tenant string,
+) (int64, time.Time, error) {
+	var n int64
+	var now time.Time
+	err := db.QueryRowContext(ctx, `SELECT COALESCE((SELECT epoch FROM execution_stream_epochs WHERE tenant=$1),0),
+        statement_timestamp()`, tenant).Scan(&n, &now)
+
+	return n, now, err
+}
+
+func (m *Manager) refresh(ctx context.Context, epoch int64) error {
+	if epoch == m.cache.epoch {
+		return nil
+	}
+	c := m.cfg
+	// The optional Atom validity deadline is absent on registry-only installs.
+	rows, err := m.db.QueryContext(ctx, `SELECT f.manifest,v.definition,v.task_id,
+        (to_jsonb(t)->>'atom_until')::timestamptz
+        FROM execution_triggers t JOIN execution_trigger_versions v
+        ON (t.tenant,t.trigger_id,t.active_revision)=(v.tenant,v.trigger_id,v.revision)
+        JOIN execution_functions f ON (v.tenant,v.function_version)=(f.tenant,f.version)
+        WHERE t.tenant=$1 AND t.lifecycle='active' AND v.verified
+        AND v.definition->'source'->>'type'='stream'
+        AND v.definition->'source'->>'binding'=$2 AND v.definition->'source'->>'channel'=$3
+        ORDER BY t.trigger_id COLLATE "C" LIMIT $4`, c.Tenant, c.Binding, c.Channel, execution.MaxCandidates+1)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	next := index{epoch: epoch}
+	for rows.Next() {
+		if len(next.entries) >= execution.MaxCandidates {
+			return ErrFanOut
+		}
+		var item candidate
+		var manifest, definition []byte
+		if err := rows.Scan(&manifest, &definition, &item.TaskID, &item.until); err != nil {
+			return err
+		}
+		if json.Unmarshal(manifest, &item.Function) != nil || json.Unmarshal(definition, &item.Trigger) != nil ||
+			item.Trigger.Tenant != c.Tenant || item.Trigger.Source != c.source() {
+			return execution.ErrInvalid
+		}
+		next.entries = append(next.entries, item)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	m.cache = next
+
+	return nil
+}
+
+func (m *Manager) selectMatches(e *event, fields map[string]jsontext.Value, now time.Time) ([]execution.Trigger, error) {
+	var selected []execution.Trigger
+	remaining := 16 << 20 // Same aggregate encoded argument ceiling as AcceptInTx.
+	for i := range m.cache.entries {
+		item := &m.cache.entries[i]
+		if item.until.Valid && !item.until.Time.After(now) {
+			continue
+		}
+		args, ok, err := item.Resolve(e.input.Tenant, e.input.Source, fields)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		encoded, err := json.Marshal(args)
+		remaining -= len(encoded)
+		if err != nil || remaining < 0 || len(selected) >= m.cfg.MaxFanOut {
+			return nil, ErrFanOut
+		}
+		selected = append(selected, item.Trigger)
+		if item.until.Valid && (e.until.IsZero() || item.until.Time.Before(e.until)) {
+			e.until = item.until.Time
+		}
+	}
+
+	return selected, nil
+}
+
+func (m *Manager) prepare(ctx context.Context, e *event, d amqp.Delivery) error {
+	fields := m.decode(e, d)
+	if fields == nil {
+		return nil
+	}
+	epoch, now, err := generation(ctx, m.db, m.cfg.Tenant)
+	if err != nil {
+		return err
+	}
+	if err := m.refresh(ctx, epoch); err != nil {
+		return err
+	}
+	e.epoch = epoch
+	selected, err := m.selectMatches(e, fields, now)
+	if errors.Is(err, execution.ErrInvalid) {
+		e.reason = "payload"
+
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for i := range selected {
+		t := selected[i]
+		if err := m.authority.AuthorizeInput(ctx, t, e.input); err != nil {
+			return err
+		}
+		e.matches = append(e.matches, Match{TriggerID: t.TriggerID, Revision: t.Revision})
+	}
+
+	return nil
+}
