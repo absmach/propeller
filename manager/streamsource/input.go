@@ -65,6 +65,8 @@ type event struct {
 	reason  string
 	matches []Match
 	epoch   int64
+	index   index
+	asOf    time.Time
 	until   time.Time
 }
 
@@ -136,6 +138,14 @@ func generation(ctx context.Context, db queryer, tenant string) (version, error)
 	return v, err
 }
 
+const eligibleRoute = `FROM execution_triggers t JOIN execution_trigger_versions v
+        ON (t.tenant,t.trigger_id,t.active_revision)=(v.tenant,v.trigger_id,v.revision)
+        JOIN execution_functions f ON (v.tenant,v.function_version)=(f.tenant,f.version)
+        WHERE t.tenant=$1 AND t.lifecycle='active' AND v.verified
+        AND COALESCE((to_jsonb(t)->>'atom_until')::timestamptz > statement_timestamp(), true)
+        AND v.definition->'source'->>'type'='stream'
+        AND v.definition->'source'->>'binding'=$2 AND v.definition->'source'->>'channel'=$3`
+
 func (m *Manager) refresh(ctx context.Context, revision int64) error {
 	if revision == m.cache.refresh {
 		return nil
@@ -146,13 +156,7 @@ func (m *Manager) refresh(ctx context.Context, revision int64) error {
 	// as -infinity, which cannot be scanned into a Go time.Time.
 	rows, err := m.db.QueryContext(ctx, `SELECT f.manifest,v.definition,v.task_id,
         (to_jsonb(t)->>'atom_until')::timestamptz
-        FROM execution_triggers t JOIN execution_trigger_versions v
-        ON (t.tenant,t.trigger_id,t.active_revision)=(v.tenant,v.trigger_id,v.revision)
-        JOIN execution_functions f ON (v.tenant,v.function_version)=(f.tenant,f.version)
-        WHERE t.tenant=$1 AND t.lifecycle='active' AND v.verified
-        AND COALESCE((to_jsonb(t)->>'atom_until')::timestamptz > statement_timestamp(), true)
-        AND v.definition->'source'->>'type'='stream'
-        AND v.definition->'source'->>'binding'=$2 AND v.definition->'source'->>'channel'=$3
+        `+eligibleRoute+`
         ORDER BY t.trigger_id COLLATE "C" LIMIT $4`, c.Tenant, c.Binding, c.Channel, execution.MaxCandidates+1)
 	if err != nil {
 		return err
@@ -232,6 +236,7 @@ func (m *Manager) prepare(ctx context.Context, e *event, d amqp.Delivery) error 
 		return err
 	}
 	e.epoch = v.epoch
+	e.index, e.asOf = m.cache, v.now
 	selected, err := m.selectMatches(e, fields, v.now)
 	if errors.Is(err, execution.ErrInvalid) {
 		e.reason = "payload"

@@ -201,6 +201,35 @@ func TestLeaseExpiryFence(t *testing.T) {
 	require.Zero(t, query(t, db, "SELECT count(*) FROM execution_runs"))
 }
 
+func TestRenewalBecomesVisibleAfterSelection(t *testing.T) {
+	t.Parallel()
+	ctx, db, c := t.Context(), database(t), config()
+	_, err := db.ExecContext(ctx, "ALTER TABLE execution_triggers ADD COLUMN IF NOT EXISTS atom_until TIMESTAMPTZ")
+	require.NoError(t, err)
+	publish(t, db, fixture(t, c), 0)
+	m := reader(t, c, db, &gate{})
+	_, err = db.ExecContext(ctx, "UPDATE execution_triggers SET atom_until=clock_timestamp()+interval '500 milliseconds'")
+	require.NoError(t, err)
+	// Hold an uncommitted renewal past the visible lease deadline. Its
+	// invalidation trigger already classified it as a simple extension.
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.ExecContext(ctx, "UPDATE execution_triggers SET atom_until=atom_until+interval '1 minute'")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, "SELECT pg_sleep(0.51)")
+	require.NoError(t, err)
+	var pending event
+	require.NoError(t, m.prepare(ctx, &pending, delivery(c, 0)))
+	require.Empty(t, pending.matches)
+	require.NoError(t, tx.Commit())
+	_, _, err = m.commit(ctx, &pending)
+	require.ErrorIs(t, err, errChanged)
+	require.Zero(t, query(t, db, "SELECT count(*) FROM execution_receipts"))
+	require.NoError(t, m.process(ctx, delivery(c, 0)))
+	require.EqualValues(t, 1, query(t, db, "SELECT count(*) FROM execution_runs"))
+}
+
 func TestRejectingLeaseExpiresBeforeCommit(t *testing.T) {
 	t.Parallel()
 	ctx, db, c := t.Context(), database(t), config()

@@ -130,11 +130,15 @@ checkpoint and receipts. Do not turn on a second independent effect writer.
   malformed replacement stops with ErrReceiptConflict and no ACK. Recheck
   the original pinned versions against current input permissions, even after
   publication or retirement. A denied replay leaves the cursor unchanged.
-  No new run or rejection is created for an existing receipt.
+  Replaying the same route creates no new run or rejection. A sibling group
+  configured for another subtopic records its own route rejection after
+  confirming that the original record is unchanged.
 * Local matching caches up to 128 active versions for the exact source.
   A per-tenant epoch tracks registry publication and eligibility in PostgreSQL.
   Extending a valid Atom lease refreshes cached deadlines without interrupting
-  in-flight authorization. A final check rolls back stale selections,
+  in-flight authorization. When the refresh counter changes, the consumer
+  checks for a route that became eligible again after its old deadline.
+  A final check rolls back stale selections,
   including empty ones. On a race with publication, expiry or a competing
   receipt, reselect and reauthorize up to twice on the same connection
   before using the connection retry budget. Resolve typed filters and

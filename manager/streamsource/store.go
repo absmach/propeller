@@ -53,6 +53,35 @@ func (e *event) fence(ctx context.Context, tx *sql.Tx) error {
 	if v.epoch != e.epoch || !e.until.IsZero() && !e.until.After(v.now) {
 		return errChanged
 	}
+	if v.refresh != e.index.refresh {
+		return e.checkRenewals(ctx, tx)
+	}
+
+	return nil
+}
+
+// An extension can commit after the previous lease expired. A reader in
+// that interval may have skipped the rule or loaded an index without it.
+// Recheck the route only on refresh. An extension of a still-eligible
+// rule or a renewal on a different route does not require reauthorization.
+func (e *event) checkRenewals(ctx context.Context, tx *sql.Tx) error {
+	seen := make([]string, 0, len(e.index.entries))
+	for i := range e.index.entries {
+		item := &e.index.entries[i]
+		if !item.until.Valid || item.until.Time.After(e.asOf) {
+			seen = append(seen, item.Trigger.TriggerID)
+		}
+	}
+	var added bool
+	src := e.input.Source
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 `+eligibleRoute+`
+        AND NOT (t.trigger_id=ANY($4::text[])))`, e.input.Tenant, src.Binding, src.Channel, seen).Scan(&added)
+	if err != nil {
+		return err
+	}
+	if added {
+		return errChanged
+	}
 
 	return nil
 }
