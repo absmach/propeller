@@ -89,7 +89,23 @@ func (d *Dispatcher) Dispatch(ctx context.Context, c execution.Claim) error {
 	}
 	call, done := context.WithDeadline(ctx, until)
 	defer done()
+	// Assignment and TLS setup may have waited. No application bytes
+	// have been written if this synchronous check refuses the invocation.
+	var refused error
+	w.beforeInvoke = func() error {
+		refused = d.store.CheckAssignment(call, c.Token, w.ID)
+
+		return refused
+	}
 	resp, result, err := d.fleet.exchange(call, w, w.request(invoke, dep, &correlation), args)
+	if refused != nil {
+		why := execution.Denied
+		if !errors.Is(refused, execution.ErrInactive) && !errors.Is(refused, execution.ErrConflict) {
+			why, refused = execution.Unavailable, execution.ErrNotReady
+		}
+
+		return d.fail(ctx, c.Token, assignment, why, refused)
+	}
 	if err != nil {
 		return errors.Join(ErrReplyUnknown, err)
 	}

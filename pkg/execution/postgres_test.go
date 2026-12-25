@@ -444,6 +444,47 @@ func TestActiveRechecksSourceAfterVersionRead(t *testing.T) {
 	require.ErrorIs(t, <-done, execution.ErrInactive)
 }
 
+func TestAcceptAfterSourceLeaseExpiresDuringVersionRead(t *testing.T) {
+	t.Parallel()
+	ctx, db, s := t.Context(), database(t), example(t)
+	key := s.Trigger.Key
+	r := registry(t, db, catalog{key: approval(s)}, ready)
+	publish(t, r, 0, s)
+	runs := store(t, db)
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	var pid int
+	require.NoError(t, tx.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid))
+	_, err = tx.ExecContext(ctx, "LOCK TABLE execution_trigger_versions IN ACCESS EXCLUSIVE MODE")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, "UPDATE execution_triggers SET atom_until=clock_timestamp()+interval '1 second'")
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	var receipt execution.Receipt
+	go func() {
+		var acceptErr error
+		receipt, acceptErr = runs.Accept(ctx, event(s), []string{key.TriggerID})
+		done <- acceptErr
+	}()
+	require.Eventually(t, func() bool {
+		var waiting bool
+		err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM pg_stat_activity, execution_triggers
+			WHERE $1=ANY(pg_blocking_pids(pid)) AND clock_timestamp()<atom_until)`, pid).Scan(&waiting)
+
+		return err == nil && waiting
+	}, time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		var expired bool
+		err := db.QueryRowContext(ctx, "SELECT clock_timestamp()>=atom_until FROM execution_triggers").Scan(&expired)
+
+		return err == nil && expired
+	}, 2*time.Second, 20*time.Millisecond)
+	require.NoError(t, tx.Commit())
+	require.NoError(t, <-done)
+	require.Empty(t, receipt.Runs)
+}
+
 func TestPostgresZeroValuesAndSecretReferences(t *testing.T) {
 	t.Parallel()
 	db := database(t)

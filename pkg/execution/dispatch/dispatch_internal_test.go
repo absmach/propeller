@@ -84,6 +84,44 @@ func manager(t *testing.T, db *sql.DB, w Worker) *Dispatcher {
 	return d
 }
 
+type holdAfterAssignment struct {
+	execution.Store
+
+	db *sql.DB
+}
+
+func (s holdAfterAssignment) Attempts(ctx context.Context, id execution.RunID, after int64, limit int) ([]execution.Attempt, error) {
+	if _, err := s.db.ExecContext(ctx, `UPDATE execution_triggers SET atom_until='-infinity'
+		WHERE EXISTS(SELECT FROM execution_attempts WHERE dispatched_at IS NOT NULL)`); err != nil {
+		return nil, err
+	}
+
+	return s.Store.Attempts(ctx, id, after, limit)
+}
+
+func TestSourceHoldDuringAssignment(t *testing.T) {
+	t.Parallel()
+	ctx, db := t.Context(), database(t)
+	var invoked atomic.Int32
+	d := manager(t, db, worker(t, "worker-a", func(r request, _ []byte) (reply, []byte) {
+		if r.Method == invoke {
+			invoked.Add(1)
+
+			return reply{Request: r, Status: "completed"}, []byte("false")
+		}
+
+		return reply{Request: r, Status: "ready"}, nil
+	}))
+	c := begin(t, d)
+	d.store = holdAfterAssignment{Store: d.store, db: db}
+	require.ErrorIs(t, d.Dispatch(ctx, c), execution.ErrInactive)
+	r, err := d.store.Get(ctx, c.RunID)
+	require.NoError(t, err)
+	require.Equal(t, execution.Failed, r.State)
+	require.Equal(t, "denied", r.Reason)
+	require.Zero(t, invoked.Load())
+}
+
 func begin(t *testing.T, d *Dispatcher) execution.Claim {
 	t.Helper()
 	ctx := t.Context()

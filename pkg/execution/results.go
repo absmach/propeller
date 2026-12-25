@@ -22,6 +22,31 @@ func (s *PostgresStore) Assign(ctx context.Context, tok Token, worker Assignment
 	})
 }
 
+// CheckAssignment is the final local check before invocation. Check both
+// the current attempt and the source in one snapshot after transport setup.
+// A newer active revision does not change a run's immutable pins.
+func (s *PostgresStore) CheckAssignment(ctx context.Context, tok Token, workerID string) error {
+	var active bool
+	err := s.db.QueryRowContext(ctx, `SELECT `+eligible+`
+		FROM execution_attempts a JOIN execution_runs r USING (tenant,run_id,generation)
+		JOIN execution_triggers t USING (tenant,trigger_id)
+		WHERE r.tenant=$1 AND r.run_id=$2 AND r.generation=$3 AND a.attempt_id=$4
+			AND a.worker_id=$5 AND a.stage='compute' AND a.dispatched_at IS NOT NULL
+			AND a.finished_at IS NULL AND r.state='running' AND r.lease_until>clock_timestamp()`,
+		tok.Tenant, tok.ID, tok.Generation, tok.AttemptID, workerID).Scan(&active)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrConflict
+	}
+	if err != nil {
+		return err
+	}
+	if !active {
+		return ErrInactive
+	}
+
+	return nil
+}
+
 func (a current) dispatch(ctx context.Context, tx *sql.Tx, worker string) error {
 	// A lock wait can outlive either lease. Lock the binding and attempt
 	// before sampling the exact dispatch time used for both comparisons.

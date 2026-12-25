@@ -170,7 +170,11 @@ generation. Expiry itself uses database time. Check it even with a cached
 index. Check expiry against current database time after any row-lock
 wait, including when resuming a paused binding. Assign and BeginAction
 lock the trigger and attempt before comparing the exact dispatch time
-with both leases. The scheduler checks
+with both leases. Run insertion checks eligibility after loading the pinned
+version. Before sending invocation bytes on a new TLS connection, the
+dispatcher checks the assigned attempt,
+worker, cancellation state and source lease in one database snapshot.
+The scheduler checks
 ActiveInTx before accepting an occurrence. A known failure closes the
 gate immediately on commit. Broker loss or removal of every reconciler
 lets the last lease expire at its original deadline. The

@@ -46,6 +46,9 @@ type Worker struct {
 	Certificate         tls.Certificate `json:"-"`
 	Roots               *x509.CertPool  `json:"-"`
 	PeerSHA256          [sha256.Size]byte
+
+	// Only set on the per-invocation copy, never on a fleet member.
+	beforeInvoke func() error
 }
 
 type deployment struct {
@@ -121,6 +124,11 @@ func (w Worker) exchange(ctx context.Context, req request, body []byte) (reply, 
 	header, err := json.Marshal(req)
 	if err != nil || len(header) > maxHeader || len(body) > maxBody {
 		return reply{}, nil, execution.ErrInvalid
+	}
+	if req.Method == invoke && w.beforeInvoke != nil {
+		if err := w.beforeInvoke(); err != nil {
+			return reply{}, nil, err
+		}
 	}
 	if err := writeFrame(conn, header, body); err != nil {
 		return reply{}, nil, execution.ErrNotReady
