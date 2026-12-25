@@ -132,6 +132,11 @@ order with the same limits. If the run keeps changing while reading the
 attempts, refresh the detail page on a 409 response. Pass `nextAfter` as
 `after` (CLI `--after`).
 
+An attempt marked `held` stopped before transmission. Its `dispatchedAt`
+timestamp, if present, records when Manager reserved the work. After the
+hold clears, Manager can claim a new generation with the same action key.
+An uncertain delivery still requires reconciliation.
+
 Read models omit arguments, results, credentials, principals, worker names,
 templates, recipients and output references. Canonical UUIDs and W3C trace
 IDs are preserved. Other source IDs are correlated by the first 16 bytes of

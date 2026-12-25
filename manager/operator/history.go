@@ -22,7 +22,7 @@ import (
 func safeCode(code string) string {
 	switch code {
 	case "", "artifact_mismatch", "not_ready", "unapproved", "invalid", "expired", "retired", "conflict", "changed", "immutable", "disabled", "oversized", "missing_or_hidden", "stale",
-		"lease_expired", "reply_unknown", "delivery_unknown", "worker_timeout", "unavailable", "denied", "invalid_result", "rejected", "not_sent", "refused", "applying", "succeeded", "canceled":
+		"lease_expired", "reply_unknown", "delivery_unknown", "worker_timeout", "unavailable", "denied", "invalid_result", "rejected", "not_sent", "refused", "applying", "succeeded", "canceled", "held":
 		return code
 	default:
 		return "unknown"
