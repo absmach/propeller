@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
@@ -31,11 +33,17 @@ const (
 	reconnTimeout  = 1
 	disconnTimeout = 250
 
+	maxConcurrentEnqueues = 64
+
 	subscribeMaxRetries = 10
 	subscribeRetryDelay = 3 * time.Second
 )
 
 var (
+	// ErrNotSubmitted means the message was neither queued nor sent. Only
+	// return it when it is safe to submit the same publication again.
+	ErrNotSubmitted = errors.New("MQTT publication not submitted")
+
 	errPublishTimeout     = errors.New("failed to publish due to timeout reached")
 	errSubscribeTimeout   = errors.New("failed to subscribe due to timeout reached")
 	errUnsubscribeTimeout = errors.New("failed to unsubscribe due to timeout reached")
@@ -50,6 +58,9 @@ type pubsub struct {
 	qos     byte
 	timeout time.Duration
 	logger  *slog.Logger
+
+	enqueueOnce  sync.Once
+	enqueueSlots chan struct{}
 }
 
 type Handler func(topic string, msg map[string]any) error
@@ -79,26 +90,50 @@ func NewPubSub(url string, qos byte, id, username, password, tenantID, channelID
 	}, nil
 }
 
+// Publish shares one deadline across slot acquisition, enqueue and completion.
+// Cancellation cannot retract a message already submitted to Paho.
 func (ps *pubsub) Publish(ctx context.Context, topic string, msg any) error {
 	if topic == "" {
 		return errEmptyTopic
 	}
+	if err := ctx.Err(); err != nil {
+		return errors.Join(ErrNotSubmitted, err)
+	}
 
 	data, err := json.Marshal(msg)
 	if err != nil {
+		return errors.Join(ErrNotSubmitted, err)
+	}
+
+	ctx, cancel := context.WithTimeoutCause(ctx, ps.timeout, errPublishTimeout)
+	defer cancel()
+	token, err := ps.enqueue(ctx, topic, data)
+	if err != nil {
 		return err
 	}
+	select {
+	case <-ctx.Done():
+		return publishCancellation(ctx)
+	case <-token.Done():
+		// Completion also signals asynchronous failures while awaiting PUBACK.
+		err := token.Error()
+		// Paho refuses a disconnected client before allocating a packet ID
+		// or persisting the publication for a subsequent reconnect.
+		if errors.Is(err, mqtt.ErrNotConnected) {
+			return errors.Join(ErrNotSubmitted, err)
+		}
 
-	token := ps.client.Publish(topic, ps.qos, false, data)
-	if token.Error() != nil {
-		return token.Error()
+		return err
 	}
+}
 
-	if ok := token.WaitTimeout(ps.timeout); !ok {
+func publishCancellation(ctx context.Context) error {
+	// A caller-provided cancellation cause cannot prove non-submission.
+	if errors.Is(context.Cause(ctx), errPublishTimeout) {
 		return errPublishTimeout
 	}
 
-	return nil
+	return ctx.Err()
 }
 
 func (ps *pubsub) Subscribe(ctx context.Context, topic string, handler Handler) error {
@@ -171,6 +206,42 @@ func (ps *pubsub) Disconnect(ctx context.Context) error {
 		ps.client.Disconnect(disconnTimeout)
 
 		return nil
+	}
+}
+
+// Paho can block inside Publish before returning a token and has no context
+// parameter. Acquire capacity before spawning and retain it until Paho returns,
+// even when the caller stops waiting. ACK waits do not occupy enqueue slots.
+func (ps *pubsub) enqueue(ctx context.Context, topic string, data []byte) (mqtt.Token, error) {
+	if ctx.Err() != nil {
+		return nil, errors.Join(ErrNotSubmitted, publishCancellation(ctx))
+	}
+	ps.enqueueOnce.Do(func() { ps.enqueueSlots = make(chan struct{}, maxConcurrentEnqueues) })
+	select {
+	case <-ctx.Done():
+		return nil, errors.Join(ErrNotSubmitted, publishCancellation(ctx))
+	case ps.enqueueSlots <- struct{}{}:
+	}
+	// Cancellation and the publisher compete for a single decision. If
+	// cancellation wins, even a late goroutine cannot submit the packet.
+	var claimed atomic.Bool
+	result := make(chan mqtt.Token, 1)
+	go func() {
+		defer func() { <-ps.enqueueSlots }()
+		if ctx.Err() == nil && !claimed.Swap(true) {
+			result <- ps.client.Publish(topic, ps.qos, false, data)
+		}
+	}()
+
+	select {
+	case <-ctx.Done():
+		if !claimed.Swap(true) {
+			return nil, errors.Join(ErrNotSubmitted, publishCancellation(ctx))
+		}
+
+		return nil, publishCancellation(ctx)
+	case token := <-result:
+		return token, nil
 	}
 }
 
