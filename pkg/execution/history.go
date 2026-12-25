@@ -50,16 +50,29 @@ func (s *PostgresStore) Get(ctx context.Context, id RunID) (Run, error) {
 	return r, err
 }
 
+const workColumns = runColumns + `,
+		i.source_type, i.binding, i.channel, i.event_time, i.payload, r.arguments, r.result`
+
 func (s *PostgresStore) Work(ctx context.Context, tok Token) (Work, error) {
-	var w Work
-	var args, result, payload []byte
-	in := &w.Input
-	row := s.db.QueryRowContext(ctx, "SELECT "+runColumns+`,
-		i.source_type, i.binding, i.channel, i.event_time, i.payload, r.arguments, r.result`+runTables+`
+	return scanWork(s.db.QueryRowContext(ctx, "SELECT "+workColumns+runTables+`
 		JOIN execution_attempts a ON a.tenant = r.tenant AND a.run_id = r.run_id AND a.generation = r.generation
 		WHERE r.tenant = $1 AND r.run_id = $2 AND r.generation = $3 AND a.attempt_id = $4
 		AND r.lease_until > clock_timestamp() AND a.finished_at IS NULL`,
-		tok.Tenant, tok.ID, tok.Generation, tok.AttemptID)
+		tok.Tenant, tok.ID, tok.Generation, tok.AttemptID))
+}
+
+// UncertainWork provides the original inputs for authorized read-back only.
+// It neither renews a lease nor authorizes a new send.
+func (s *PostgresStore) UncertainWork(ctx context.Context, id RunID, generation int64, key uuid.UUID) (Work, error) {
+	return scanWork(s.db.QueryRowContext(ctx, "SELECT "+workColumns+runTables+`
+		WHERE r.tenant = $1 AND r.run_id = $2 AND r.generation = $3 AND p.action_key = $4
+		AND r.state = 'uncertain' AND p.state = 'uncertain'`, id.Tenant, id.ID, generation, key))
+}
+
+func scanWork(row *sql.Row) (Work, error) {
+	var w Work
+	var args, result, payload []byte
+	in := &w.Input
 	err := scanRun(row, &w.Run, &in.Source.Type, &in.Source.Binding, &in.Source.Channel,
 		&in.EventTime, &payload, &args, &result)
 	if errors.Is(err, sql.ErrNoRows) {

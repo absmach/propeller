@@ -8,7 +8,6 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
-	"slices"
 	"time"
 )
 
@@ -80,17 +79,14 @@ func accept(ctx context.Context, tx *sql.Tx, in Input, candidates []string) (Rec
 	if json.Unmarshal(in.Payload, &fields) != nil || fields == nil {
 		return Receipt{}, ErrInvalid
 	}
-	ids := slices.Clone(candidates)
-	slices.Sort(ids)
+	selected, err := selectActive(ctx, tx, in.Tenant, candidates)
+	if err != nil {
+		return Receipt{}, err
+	}
 	remaining := maxPayloadBytes
-	for _, id := range slices.Compact(ids) {
-		if !identifier.MatchString(id) {
-			return Receipt{}, ErrInvalid
-		}
-		snapshot, err := ActiveInTx(ctx, tx, Key{Tenant: in.Tenant, TriggerID: id})
-		if errors.Is(err, ErrInactive) {
-			continue
-		}
+	for _, binding := range selected {
+		id := binding.key.TriggerID
+		snapshot, err := version(ctx, tx, binding.key, binding.revision, false)
 		if err != nil {
 			return Receipt{}, err
 		}
@@ -159,4 +155,46 @@ func duplicate(ctx context.Context, tx *sql.Tx, in Input, sum []byte) (Receipt, 
 	}
 
 	return r, rows.Err()
+}
+
+type selection struct {
+	key      Key
+	revision int64
+}
+
+// A paused binding may resume while a later match is disabled. Lock all
+// existing candidates, including drafts and pauses, in the same order for
+// every consumer. Then read the selected revisions in one statement snapshot,
+// including any new keys that committed while we waited for the locks.
+func selectActive(ctx context.Context, tx *sql.Tx, tenant string, ids []string) ([]selection, error) {
+	for _, id := range ids {
+		if !identifier.MatchString(id) {
+			return nil, ErrInvalid
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT trigger_id FROM execution_triggers
+		WHERE tenant = $1 AND trigger_id = ANY($2::text[])
+		ORDER BY trigger_id COLLATE "C" FOR SHARE`, tenant, ids); err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT trigger_id, active_revision FROM execution_triggers
+		WHERE tenant = $1 AND trigger_id = ANY($2::text[]) AND lifecycle = 'active'
+		ORDER BY trigger_id COLLATE "C"`, tenant, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var selected []selection
+	for rows.Next() {
+		binding := selection{key: Key{Tenant: tenant}}
+		if err := rows.Scan(&binding.key.TriggerID, &binding.revision); err != nil {
+			return nil, err
+		}
+		selected = append(selected, binding)
+	}
+
+	return selected, rows.Err()
 }

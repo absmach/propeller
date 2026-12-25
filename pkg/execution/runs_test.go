@@ -14,6 +14,7 @@ import (
 	"github.com/absmach/propeller/pkg/storage"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	migrate "github.com/rubenv/sql-migrate"
 	"github.com/stretchr/testify/require"
 )
@@ -393,4 +394,50 @@ func TestPostgresStorageOptIn(t *testing.T) {
 	var actual string
 	require.NoError(t, enabled.ExecutionDB.QueryRowContext(ctx, "SELECT current_schema()").Scan(&actual))
 	require.Equal(t, schema, actual)
+}
+
+// Switching active bindings must not interleave with selection and leave a
+// durable, empty receipt when at least one of the two always matched.
+func TestAcceptLocksPausedCandidateUntilHandoff(t *testing.T) {
+	t.Parallel()
+	ctx, db := t.Context(), database(t)
+	a, z := example(t), example(t)
+	a.Trigger.TriggerID, z.Trigger.TriggerID = "a", "z"
+	r := registry(t, db, catalog{a.Trigger.Key: approval(a), z.Trigger.Key: approval(z)}, ready)
+	first, last := publish(t, r, 0, a), publish(t, r, 0, z)
+	paused, err := r.SetLifecycle(ctx, a.Trigger.Key, first.Generation, execution.Paused)
+	require.NoError(t, err)
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	in := event(a)
+	ids := []string{"z", "a", "missing"}
+	receipt, err := execution.AcceptInTx(ctx, tx, in, ids)
+	require.NoError(t, err)
+	require.Len(t, receipt.Runs, 1)
+	// Probe with a second connection before committing the offset. A resume
+	// of the paused candidate must wait just like an edit of the active one.
+	for _, id := range []string{"a", "z"} {
+		_, err = db.ExecContext(ctx, `SELECT generation FROM execution_triggers
+			WHERE tenant = $1 AND trigger_id = $2 FOR UPDATE NOWAIT`, in.Tenant, id)
+		var lockErr *pgconn.PgError
+		require.ErrorAs(t, err, &lockErr, "candidate %s must remain locked", id)
+		require.Equal(t, "55P03", lockErr.Code)
+	}
+	require.NoError(t, tx.Commit())
+	_, err = r.SetLifecycle(ctx, a.Trigger.Key, paused.Generation, execution.Active)
+	require.NoError(t, err)
+	_, err = r.SetLifecycle(ctx, z.Trigger.Key, last.Generation, execution.Paused)
+	require.NoError(t, err)
+	queue := store(t, db)
+	replay, err := queue.Accept(ctx, in, ids)
+	require.NoError(t, err)
+	require.True(t, replay.Duplicate)
+	require.Equal(t, receipt.Runs, replay.Runs)
+	require.Equal(t, "z", get(t, queue, replay.Runs[0]).TriggerID)
+	in.EventID = "fresh"
+	next, err := queue.Accept(ctx, in, ids)
+	require.NoError(t, err)
+	require.Len(t, next.Runs, 1)
+	require.Equal(t, "a", get(t, queue, next.Runs[0]).TriggerID)
 }

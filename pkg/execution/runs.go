@@ -128,7 +128,7 @@ type Run struct {
 	Action                        *PendingAction
 }
 
-// Work is private and returned only for the current leased attempt.
+// Work is private to the current attempt or a restricted reconciliation read.
 type Work struct {
 	Run
 
@@ -198,6 +198,7 @@ type InvocationStore interface {
 }
 
 type ActionStore interface {
+	UncertainWork(ctx context.Context, id RunID, generation int64, key uuid.UUID) (Work, error)
 	BeginAction(ctx context.Context, tok Token, key uuid.UUID) error
 	FinishAction(ctx context.Context, tok Token, key uuid.UUID, delivery Delivery) error
 	Reconcile(ctx context.Context, id RunID, generation int64, key uuid.UUID, evidence Delivery) error

@@ -116,8 +116,9 @@ or trace ID starts with an ASCII letter or digit and allows letters, digits,
   exact payload bytes (including whitespace), actor or UTC event time at
   microsecond precision returns `ErrReceiptConflict`. Preserve original
   serialization and time on retries. The first trace ID stays with the input.
-* The transaction sorts and deduplicates up to 128 IDs. For each ID,
-  `ActiveInTx` locks the active pointer until commit. Missing or inactive
+* The transaction sorts and deduplicates up to 128 IDs. It locks all
+  existing candidates in ID order until commit, including drafts and pauses.
+  A single statement selects the active revisions. Missing or inactive
   bindings are skipped. `Snapshot.Resolve` checks source, filters and ordered
   inputs. Invalid present filter scalars take precedence over absent or
   unequal filters. A validation or database error aborts acceptance. The
@@ -197,7 +198,10 @@ Already leased attempts may still finish.
   Report `Confirmed`, `NotSent` (definitely unaccepted), `Refused` (permanent)
   or `Unknown` through `FinishAction`. An expired send or lost acknowledgement
   stays uncertain. Verify the original key and content at the destination
-  before `Reconcile`. Confirmed evidence succeeds. Definitive non-acceptance
+  before `Reconcile`. An authorized reconciler can use `UncertainWork`
+  with the tenant, run, generation and original action key to reconstruct
+  the expected content. This read cannot claim or resend work. Never expose
+  it through a history endpoint. Confirmed evidence succeeds. Definitive non-acceptance
   moves to failed for explicit retry. Without evidence, leave it uncertain.
 * **Recovery.** Before a send starts, expiry schedules safe recomputation
   or resumption of the saved action. A lost worker reply records
