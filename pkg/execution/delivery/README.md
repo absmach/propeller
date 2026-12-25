@@ -86,6 +86,12 @@ and `propellerOrigin` with original tenant, source, event ID and actor. Metadata
 comes from the verified input. Downstream consumers must deduplicate by
 delivery ID because the broker can redeliver.
 
+A wait that expires before acquiring publish capacity or a disconnected
+client that refuses the message can retry with the same delivery ID.
+Custom publishers may wrap `mqtt.ErrNotSubmitted` only with proof that no
+queue or transport accepted the message. A timeout inside the broker client
+or a missing acknowledgement requires reconciliation.
+
 ### Private files and trusted report composition
 
 Open a dedicated absolute directory owned by the Manager service, mode 0700,

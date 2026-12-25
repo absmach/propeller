@@ -5,13 +5,16 @@ import (
 	"database/sql"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 
 	"github.com/absmach/propeller/pkg/execution"
 	"github.com/absmach/propeller/pkg/execution/actions"
+	"github.com/absmach/propeller/pkg/mqtt"
 )
 
 // Publisher is the publish-only subset of mqtt.PubSub. Supply an isolated
-// application publisher with acknowledgement and bounded write time.
+// application publisher with acknowledgement and bounded write time. Only
+// wrap mqtt.ErrNotSubmitted when an enqueue is known to have been refused.
 type Publisher interface {
 	Publish(ctx context.Context, topic string, msg any) error
 }
@@ -68,6 +71,10 @@ func (s *Stream) Send(ctx context.Context, e actions.Effect) execution.Delivery 
 
 	return s.dispatch(ctx, e, digest, access, func(ctx context.Context) result {
 		if err := s.publisher.Publish(ctx, s.topic, msg); err != nil {
+			if errors.Is(err, mqtt.ErrNotSubmitted) {
+				return result{outcome: execution.NotSent}
+			}
+
 			return result{outcome: execution.Unknown}
 		}
 

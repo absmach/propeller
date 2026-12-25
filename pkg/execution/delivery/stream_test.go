@@ -10,6 +10,7 @@ import (
 	"github.com/absmach/propeller/pkg/execution"
 	"github.com/absmach/propeller/pkg/execution/actions"
 	"github.com/absmach/propeller/pkg/execution/delivery"
+	"github.com/absmach/propeller/pkg/mqtt"
 	"github.com/stretchr/testify/require"
 )
 
@@ -91,6 +92,36 @@ func TestFirstHopOnly(t *testing.T) {
 	require.Equal(t, execution.Unknown, stream.Send(ctx, lost))
 	require.Equal(t, execution.Unknown, stream.Lookup(ctx, lost))
 	require.Equal(t, execution.Unknown, stream.Send(ctx, retry(lost)))
+	require.Equal(t, 2, calls)
+}
+
+func TestStreamUnsubmittedRetry(t *testing.T) {
+	t.Parallel()
+	ctx, db, cfg := t.Context(), database(t), config()
+	e := effect(cfg)
+	store, err := execution.NewPostgresStore(db)
+	require.NoError(t, err)
+	_, err = store.Accept(ctx, execution.Input{
+		Tenant: e.Tenant, Source: e.Source, EventID: e.EventID, Actor: e.Actor,
+		TraceID: e.TraceID, EventTime: time.Now(), Payload: []byte(`{"value":97}`),
+	}, nil)
+	require.NoError(t, err)
+
+	var calls int
+	p := publisher(func(context.Context, string, any) error {
+		calls++
+		if calls == 1 {
+			return errors.Join(mqtt.ErrNotSubmitted, context.DeadlineExceeded)
+		}
+
+		return nil
+	})
+	stream, err := delivery.NewStream(db, cfg, "target", p)
+	require.NoError(t, err)
+	require.Equal(t, execution.NotSent, stream.Send(ctx, e))
+	require.Equal(t, execution.NotSent, stream.Lookup(ctx, e))
+	require.Equal(t, execution.Confirmed, stream.Send(ctx, retry(e)))
+	require.Equal(t, execution.Confirmed, stream.Send(ctx, retry(e)))
 	require.Equal(t, 2, calls)
 }
 

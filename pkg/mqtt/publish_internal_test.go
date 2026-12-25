@@ -93,24 +93,36 @@ func TestPublishCancellation(t *testing.T) {
 		ps := &pubsub{client: client, qos: 1, timeout: time.Minute}
 		canceled, stop := context.WithCancel(t.Context())
 		stop()
-		require.ErrorIs(t, ps.Publish(canceled, "test", true), context.Canceled)
+		err := ps.Publish(canceled, "test", true)
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, err, ErrNotSubmitted)
 		require.Zero(t, calls.Load())
 
 		// Cancel first during enqueue, then while waiting for PUBACK.
 		for range 2 {
-			ctx, cancel := context.WithCancel(t.Context())
+			ctx, cancel := context.WithCancelCause(t.Context())
 			result := make(chan error, 1)
 			start := time.Now()
 			go func() { result <- ps.Publish(ctx, "test", true) }()
 			synctest.Wait()
-			cancel()
-			require.ErrorIs(t, <-result, context.Canceled)
+			cancel(ErrNotSubmitted)
+			err := <-result
+			require.ErrorIs(t, err, context.Canceled)
+			require.NotErrorIs(t, err, ErrNotSubmitted)
 			require.Equal(t, time.Duration(0), time.Since(start))
 		}
 		close(release)
 		synctest.Wait()
 		require.Equal(t, int32(2), calls.Load())
 	})
+}
+
+func TestPublishDisconnected(t *testing.T) {
+	t.Parallel()
+	ps := &pubsub{client: paho.NewClient(paho.NewClientOptions()), qos: 1, timeout: time.Second}
+	err := ps.Publish(t.Context(), "test", true)
+	require.ErrorIs(t, err, ErrNotSubmitted)
+	require.ErrorIs(t, err, paho.ErrNotConnected)
 }
 
 func TestPublishBoundsStalledEnqueues(t *testing.T) {
@@ -127,8 +139,10 @@ func TestPublishBoundsStalledEnqueues(t *testing.T) {
 			return token
 		}}
 		ps := &pubsub{client: client, qos: 1, timeout: time.Second}
-		for range 2 * maxConcurrentEnqueues {
-			require.ErrorIs(t, ps.Publish(t.Context(), "test", true), errPublishTimeout)
+		for i := range 2 * maxConcurrentEnqueues {
+			err := ps.Publish(t.Context(), "test", true)
+			require.ErrorIs(t, err, errPublishTimeout)
+			require.Equal(t, i >= maxConcurrentEnqueues, errors.Is(err, ErrNotSubmitted))
 		}
 		synctest.Wait()
 		require.Equal(t, int32(maxConcurrentEnqueues), calls.Load())

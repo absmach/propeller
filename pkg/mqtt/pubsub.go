@@ -39,6 +39,10 @@ const (
 )
 
 var (
+	// ErrNotSubmitted means the message was neither queued nor sent. Only
+	// return it when it is safe to submit the same publication again.
+	ErrNotSubmitted = errors.New("MQTT publication not submitted")
+
 	errPublishTimeout     = errors.New("failed to publish due to timeout reached")
 	errSubscribeTimeout   = errors.New("failed to subscribe due to timeout reached")
 	errUnsubscribeTimeout = errors.New("failed to unsubscribe due to timeout reached")
@@ -92,7 +96,7 @@ func (ps *pubsub) Publish(ctx context.Context, topic string, msg any) error {
 		return errEmptyTopic
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return errors.Join(ErrNotSubmitted, err)
 	}
 
 	data, err := json.Marshal(msg)
@@ -108,11 +112,27 @@ func (ps *pubsub) Publish(ctx context.Context, topic string, msg any) error {
 	}
 	select {
 	case <-ctx.Done():
-		return context.Cause(ctx)
+		return publishCancellation(ctx)
 	case <-token.Done():
 		// Completion also signals asynchronous failures while awaiting PUBACK.
-		return token.Error()
+		err := token.Error()
+		// Paho refuses a disconnected client before allocating a packet ID
+		// or persisting the publication for a subsequent reconnect.
+		if errors.Is(err, mqtt.ErrNotConnected) {
+			return errors.Join(ErrNotSubmitted, err)
+		}
+
+		return err
 	}
+}
+
+func publishCancellation(ctx context.Context) error {
+	// A caller-provided cancellation cause cannot prove non-submission.
+	if errors.Is(context.Cause(ctx), errPublishTimeout) {
+		return errPublishTimeout
+	}
+
+	return ctx.Err()
 }
 
 func (ps *pubsub) Subscribe(ctx context.Context, topic string, handler Handler) error {
@@ -195,7 +215,7 @@ func (ps *pubsub) enqueue(ctx context.Context, topic string, data []byte) (mqtt.
 	ps.enqueueOnce.Do(func() { ps.enqueueSlots = make(chan struct{}, maxConcurrentEnqueues) })
 	select {
 	case <-ctx.Done():
-		return nil, context.Cause(ctx)
+		return nil, errors.Join(ErrNotSubmitted, publishCancellation(ctx))
 	case ps.enqueueSlots <- struct{}{}:
 	}
 	result := make(chan mqtt.Token, 1)
@@ -208,7 +228,7 @@ func (ps *pubsub) enqueue(ctx context.Context, topic string, data []byte) (mqtt.
 
 	select {
 	case <-ctx.Done():
-		return nil, context.Cause(ctx)
+		return nil, publishCancellation(ctx)
 	case token := <-result:
 		return token, nil
 	}
