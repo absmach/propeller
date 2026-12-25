@@ -174,7 +174,21 @@ func (r *PostgresRegistry) Pinned(ctx context.Context, key Key, revision int64) 
 
 // Active is for inspection. Use ActiveInTx for durable acceptance.
 func (r *PostgresRegistry) Active(ctx context.Context, key Key) (Snapshot, error) {
-	return active(ctx, r.db, key, "", ErrNotFound)
+	snap, err := active(ctx, r.db, key, "", ErrNotFound)
+	if !errors.Is(err, ErrNotFound) {
+		return snap, err
+	}
+	// A reserved source key can be held before its first valid publication.
+	var reserved bool
+	if err := r.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM execution_atom_bindings
+			WHERE tenant=$1 AND trigger_id=$2)`, key.Tenant, key.TriggerID).Scan(&reserved); err != nil {
+		return Snapshot{}, err
+	}
+	if reserved {
+		return Snapshot{}, ErrInactive
+	}
+
+	return Snapshot{}, ErrNotFound
 }
 
 // ActiveInTx serializes receipt acceptance with publication, pause and
@@ -184,12 +198,16 @@ func ActiveInTx(ctx context.Context, tx *sql.Tx, key Key) (Snapshot, error) {
 	return active(ctx, tx, key, " FOR SHARE", ErrInactive)
 }
 
-const eligible = `lifecycle = 'active' AND (atom_until IS NULL OR atom_until > statement_timestamp())`
+const eligible = `lifecycle = 'active' AND (atom_until IS NULL OR atom_until > clock_timestamp())`
 
 func active(ctx context.Context, q rowQueryer, key Key, lock string, missing error) (Snapshot, error) {
 	var revision int64
-	err := q.QueryRowContext(ctx, `SELECT CASE WHEN `+eligible+` THEN active_revision ELSE 0 END FROM execution_triggers
-		WHERE tenant = $1 AND trigger_id = $2`+lock,
+	// A SELECT target expression may run before LockRows waits. Evaluate
+	// expiry outside the locking query, once PostgreSQL has the current row.
+	err := q.QueryRowContext(ctx, `WITH binding AS MATERIALIZED (
+			SELECT lifecycle, atom_until, active_revision FROM execution_triggers
+			WHERE tenant = $1 AND trigger_id = $2`+lock+`
+		) SELECT CASE WHEN `+eligible+` THEN active_revision ELSE 0 END FROM binding`,
 		key.Tenant, key.TriggerID).Scan(&revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Snapshot{}, missing

@@ -110,6 +110,7 @@ func (l live) start(reg *execution.PostgresRegistry) *Service {
 	require.NoError(t, err)
 	svc, err := Load(filepath.Join(l.dir, "config"), l.db, reg, authority, slog.Default())
 	require.NoError(t, err)
+	require.NoError(t, svc.Reserve(ctx))
 	done := make(chan error, 1)
 	go func() { done <- svc.Start(ctx) }()
 	t.Cleanup(func() {

@@ -127,7 +127,10 @@ def exercise(work, publisher):
     dsn = f"postgres://propeller:{db['PGPASSWORD']}@127.0.0.1:{pg}/"
     secret = secrets.token_urlsafe(32)
     atom = dict(env, ADMIN_SECRET=secret, ATOM_APP_DIR=str(app), ATOM_APP_STRICT="true", ATOM_APP_WITHOUT="files",
-                ATOM_HTTP_RATE_LIMIT_GRAPHQL="5000", ATOM_HTTP_RATE_LIMIT_AUTH_ROUTES="5000",
+                # Two rapid reconcilers revalidate editor grants and introspect
+                # credentials on every check. Introspection uses the admin bucket.
+                ATOM_HTTP_RATE_LIMIT_ADMIN_ROUTES="5000", ATOM_HTTP_RATE_LIMIT_GRAPHQL="5000",
+                ATOM_HTTP_RATE_LIMIT_AUTH_ROUTES="5000",
                 ATOM_BOOTSTRAP_FILE=str(app / "atom-bootstrap.yaml"), ATOM_KEY_ENCRYPTION_KEY=base64.b64encode(os.urandom(32)).decode(),
                 DATABASE_URL=dsn+"postgres", LISTEN_ADDR=f"127.0.0.1:{http}", GRPC_ADDR=f"127.0.0.1:{grpc}",
                 ATOM_EVENTS_AMQP_URL=publisher, ATOM_EVENTS_AMQP_EXCHANGE="fixture",

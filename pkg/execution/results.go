@@ -23,21 +23,36 @@ func (s *PostgresStore) Assign(ctx context.Context, tok Token, worker Assignment
 }
 
 func (a current) dispatch(ctx context.Context, tx *sql.Tx, worker string) error {
-	// An edit does not invalidate historical versions. Pause or retirement
-	// prevents new dispatch intent for every revision of the binding.
-	var active bool
-	err := tx.QueryRowContext(ctx, `SELECT `+eligible+` FROM execution_triggers
-		WHERE tenant = $1 AND trigger_id = $2 FOR SHARE`, a.Tenant, a.key.TriggerID).Scan(&active)
+	// A lock wait can outlive either lease. Lock the binding and attempt
+	// before sampling the exact dispatch time used for both comparisons.
+	var active, sent bool
+	err := tx.QueryRowContext(ctx, `WITH locked AS MATERIALIZED (
+			SELECT t.lifecycle, t.atom_until, a.lease_until
+			FROM execution_triggers t JOIN execution_attempts a ON a.tenant=t.tenant
+			WHERE t.tenant=$1 AND t.trigger_id=$2 AND a.run_id=$3 AND a.generation=$4
+			FOR SHARE OF t FOR UPDATE OF a
+		), intent AS MATERIALIZED (
+			SELECT lifecycle, atom_until, lease_until, clock_timestamp() AS at FROM locked
+		), decision AS MATERIALIZED (
+			SELECT at, lease_until, lifecycle='active' AND (atom_until IS NULL OR atom_until > at) AS active
+			FROM intent
+		), dispatched AS (
+			UPDATE execution_attempts a SET worker_id=$5, dispatched_at=d.at FROM decision d
+			WHERE a.tenant=$1 AND a.run_id=$3 AND a.generation=$4 AND a.dispatched_at IS NULL
+			  AND d.active AND d.lease_until > d.at RETURNING 1
+		) SELECT active, EXISTS(SELECT FROM dispatched) FROM decision`,
+		a.Tenant, a.key.TriggerID, a.ID, a.Generation, worker).Scan(&active, &sent)
 	if err != nil {
 		return err
 	}
 	if !active {
 		return ErrInactive
 	}
+	if !sent {
+		return ErrConflict
+	}
 
-	return changed(tx.ExecContext(ctx, `UPDATE execution_attempts SET worker_id = $4, dispatched_at = clock_timestamp()
-		WHERE tenant = $1 AND run_id = $2 AND generation = $3 AND dispatched_at IS NULL
-		AND lease_until > clock_timestamp()`, a.Tenant, a.ID, a.Generation, worker))
+	return nil
 }
 
 func changed(res sql.Result, err error) error {

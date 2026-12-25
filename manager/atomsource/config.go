@@ -81,7 +81,7 @@ type Service struct {
 	http     *http.Client
 }
 
-// Tenants returns a fresh sorted list for deployment validation before Start.
+// Tenants returns a fresh sorted list for validation before Reserve or Start.
 func (s *Service) Tenants() []string {
 	ids := make(map[string]bool)
 	for _, m := range s.cfg.Mappings {

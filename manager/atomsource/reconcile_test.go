@@ -1,0 +1,197 @@
+//nolint:testpackage // Exercise refresh and bounded scans without a broker.
+package atomsource
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/absmach/propeller/pkg/execution"
+	"github.com/absmach/propeller/pkg/execution/authz"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+)
+
+type object = map[string]any
+
+// Use the production authority against a synthetic Atom origin. Revocation
+// affects only the editor's named grant, never the scoped reader.
+func testSource(t *testing.T, snap execution.Snapshot, denied *atomic.Value, app http.HandlerFunc, probe ready) *Service {
+	t.Helper()
+	dir := t.TempDir()
+	k := snap.Trigger.Key
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		enc := json.NewEncoder(w)
+		switch r.URL.Path {
+		case "/auth/introspect":
+			id := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			_ = enc.Encode(object{"tenant_id": k.Tenant, "entity_id": id, "active": true})
+		case "/graphql":
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(body), "myTenantRoles") {
+				_, _ = io.WriteString(w, `{"data":{"myTenantRoles":["checker"]}}`)
+
+				return
+			}
+			blocked, _ := denied.Load().(string)
+			allowed := blocked == "" || !strings.Contains(string(body), `"action":"`+blocked+`"`)
+			_ = enc.Encode(object{"data": object{"authzCheck": object{"allowed": allowed}}})
+		default:
+			app(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	account := func(id string) object {
+		path := filepath.Join(dir, id)
+		require.NoError(t, os.WriteFile(path, []byte(id), 0o600))
+
+		return object{"subject": id, "tokenFile": path}
+	}
+	grant := func(action string) object {
+		return object{"action": action, "record": uuid.NewString(), "model": "Gate"}
+	}
+	reader, runner := uuid.NewString(), snap.Trigger.RunAs
+	rules := []object{
+		{"op": "readConfig", "id": "settings", "service": reader, "permission": grant("read")},
+		{"op": "edit", "id": k.TriggerID, "actor": grant("edit")},
+		{"op": "activate", "id": k.TriggerID, "actor": grant("activate")},
+		{
+			"op": "invoke", "id": k.TriggerID, "actor": grant("invoke"), "principal": grant("run"), "runAs": runner,
+			"task": snap.TaskID, "workers": []string{"worker"}, "source": execution.Source{Type: "atom", Binding: "settings"},
+		},
+	}
+	tenant := object{
+		"id": k.Tenant, "checkerRole": "checker", "checker": account(uuid.NewString()),
+		"services": []object{account(reader), account(runner)}, "rules": rules,
+	}
+	policy, err := json.Marshal(object{"atomURL": server.URL, "tenants": []object{tenant}})
+	require.NoError(t, err)
+	path := filepath.Join(dir, "policy.json")
+	require.NoError(t, os.WriteFile(path, policy, 0o600))
+	logger := slog.New(slog.DiscardHandler)
+	authority, err := authz.Load(t.Context(), path, logger)
+	require.NoError(t, err)
+	db := database(t)
+	reg, err := execution.NewPostgresRegistry(db, catalog{k: allow(snap)}, probe)
+	require.NoError(t, err)
+
+	return &Service{db: db, registry: reg, auth: authority, log: logger, http: server.Client(), cfg: config{Interval: 30}}
+}
+
+func TestEditorRevokedDuringReadiness(t *testing.T) {
+	t.Parallel()
+	for _, grant := range []string{"edit", "activate"} {
+		t.Run(grant, func(t *testing.T) {
+			t.Parallel()
+			ctx, snap := t.Context(), example(t)
+			snap.Trigger.RunAs = uuid.NewString()
+			m := mapping{
+				Key: snap.Trigger.Key, Model: "Setting", Binding: "settings", Actor: "owner",
+				Rule: &rule{ID: uuid.NewString(), Revision: "version", Enabled: "enabled", snapshot: snap},
+			}
+			row := object{"id": m.Rule.ID, "version": 7, "owner": uuid.NewString(), "enabled": true}
+			var denied atomic.Value
+			svc := testSource(t, snap, &denied, func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(row)
+			}, ready{func(context.Context) { denied.Store(grant) }})
+			require.NoError(t, svc.register(ctx, m))
+			require.NoError(t, svc.refresh(ctx, m, m.Rule.ID))
+			require.Equal(t, grant, denied.Load())
+			state, err := Status(ctx, svc.db, m.Key)
+			require.NoError(t, err)
+			require.Equal(t, State{DesiredRevision: 7, Failure: "denied"}, state)
+			_, err = svc.registry.Active(ctx, m.Key)
+			require.ErrorIs(t, err, execution.ErrInactive)
+		})
+	}
+}
+
+func TestCommandPageShrinksWithoutSkipping(t *testing.T) {
+	t.Parallel()
+	ctx, snap := t.Context(), example(t)
+	snap.Trigger.RunAs = uuid.NewString()
+	snap.Trigger.Source = execution.Source{Type: "atom", Binding: "settings"}
+	snap.Trigger.Filter = nil
+	m := mapping{
+		Key: snap.Trigger.Key, Model: "Job", Binding: "settings", Actor: "creator", Fields: map[string]string{"temperature": "amount"},
+		Command: &command{State: "state", Pending: "pending", Key: "request"},
+	}
+	ids := make([]string, 5)
+	for i := range ids {
+		ids[i] = uuid.NewString()
+	}
+	slices.Sort(ids)
+	actor := uuid.NewString()
+	var lists atomic.Int32
+	var oversized atomic.Bool
+	row := func(id string) object {
+		return object{"id": id, "state": "pending", "creator": actor, "request": id, "amount": 33}
+	}
+	svc := testSource(t, snap, new(atomic.Value), func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			ID    string
+			Limit int
+			After struct{ ID string }
+		}
+		if json.NewDecoder(r.Body).Decode(&q) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+
+			return
+		}
+		enc := json.NewEncoder(w)
+		if r.URL.Path == "/app/get" {
+			_ = enc.Encode(row(q.ID))
+
+			return
+		}
+		lists.Add(1)
+		start := slices.Index(ids, q.After.ID) + 1
+		items := []object{}
+		for _, id := range ids[start:min(start+q.Limit, len(ids))] {
+			item := row(id)
+			// Four records exceed the response cap. Two fit.
+			size := 600 << 10
+			if oversized.Load() {
+				size = 2 << 20
+			}
+			item["memo"] = strings.Repeat("x", size)
+			items = append(items, item)
+		}
+		_ = enc.Encode(object{"items": items})
+	}, ready{})
+	reg, ok := svc.registry.(*execution.PostgresRegistry)
+	require.True(t, ok)
+	snap.Trigger.OnTrue = nil
+	st, err := reg.Save(ctx, m.Key, 0, snap)
+	require.NoError(t, err)
+	_, err = reg.Activate(ctx, m.Key, st.Generation, 7)
+	require.NoError(t, err)
+	svc.cfg.PageSize, svc.cfg.Pages = 8, 2
+	check := func(cursor string, runs int) {
+		var last string
+		var count int
+		require.NoError(t, svc.db.QueryRowContext(ctx, "SELECT last_id FROM execution_atom_cursors").Scan(&last))
+		require.NoError(t, svc.db.QueryRowContext(ctx, "SELECT count(*) FROM execution_runs").Scan(&count))
+		require.Equal(t, cursor, last)
+		require.Equal(t, runs, count)
+	}
+	require.NoError(t, svc.commands(ctx, m))
+	require.EqualValues(t, 4, lists.Load()) // 8, 4, 2 and another page of 2
+	check(ids[3], 4)
+	oversized.Store(true)
+	require.ErrorIs(t, svc.commands(ctx, m), errOversized)
+	require.EqualValues(t, 8, lists.Load()) // Stops at one without advancing.
+	check(ids[3], 4)
+	oversized.Store(false)
+	require.NoError(t, svc.commands(ctx, m))
+	check("", 5)
+}

@@ -17,16 +17,22 @@ for _, tenant := range source.Tenants() {
         return execution.ErrUnapproved
     }
 }
+if err := source.Reserve(ctx); err != nil {
+    return err
+}
 return source.Start(ctx)
 ```
 
-Run this in a supervised loop before enabling work. Start blocks and returns
-the context error on shutdown. Validate the tenant set **before** calling it.
+Validate the tenant set first. Call Reserve synchronously before opening
+operator routes or starting work. It reserves rule keys in PostgreSQL without
+a broker connection. A failed reservation can be retried. Start repeats
+Reserve safely, then blocks until cancellation and returns the context error.
+Run Start under supervision.
 The scoped registry must implement Active and PrepareAtom. Check the tenant
 on both, including the supplied snapshot key, before delegating to
 PostgresRegistry. The returned installation function runs in the source's
 short transaction, after all remote checks. Use the same deployment files on
-every replica. Reserve source keys before allowing operator writes.
+every replica.
 
 ## Broker trust and routing
 
@@ -101,7 +107,9 @@ the policy's fixed Atom origin. The reader has no status-write privilege.
   Authorize creation and every edit as the stored owner, or enforce a
   trustworthy current editor for each revision. A freely editable actor
   field is unsafe. The service checks that actor's current `edit` and
-  `activate` permissions. Old envelopes may describe an earlier editor.
+  `activate` permissions before worker readiness and again after reading
+  the unchanged record at the end of verification. Failure of either check
+  holds the binding. Old envelopes may describe an earlier editor.
   Only the current record supplies actor evidence.
 * Start from a reviewed [snapshot](../../pkg/execution/example.json)
   matching the exact tenant and trigger. The source replaces the revision
@@ -127,19 +135,28 @@ Consumption with prefetch 8 starts before every scan. Configured rules
 use bounded point reads, including records now invisible in a list.
 Pending commands use ascending ID pages with durable cursors that wrap.
 Limits are 256 mappings, 1–100 pages of 1–100 rows per command mapping,
-2 MiB per Atom response and 64 KiB per notification. Size the scan below
-the lease duration. Delivery is acknowledged after durable progress.
+2 MiB per Atom response and 64 KiB per notification. If a command list
+exceeds 2 MiB, the source halves the requested row count without moving
+the cursor. It retains the smaller limit for the rest of the scan, with
+at most six extra requests at the maximum page size. If even one row
+exceeds the response limit, the scan reports `oversized` and retains its
+cursor. Reduce the record size before retrying. Size the scan below the
+lease duration and allow for credential introspection in Atom's admin
+rate limit. Delivery is acknowledged after durable progress.
 Redelivery between progress and the event marker repeats an idempotent
 refresh. PostgreSQL compares the pre-read generation on publication.
 No remote request holds a database lock. Duplicate command acceptance
 and run creation share a transaction. Retain event markers and command
 keys independently of payload retention and budget for their growth.
 
-For #334 filter on `lifecycle='active' AND (atom_until IS NULL OR atom_until
+For #334 prefilter the index on `lifecycle='active' AND (atom_until IS NULL OR atom_until
 > statement_timestamp())`. Revalidate selections through ActiveInTx and
 AcceptInTx. Publication, disablement and recovery change the public
 generation. Expiry itself uses database time. Check it even with a cached
-index. Assign and BeginAction also enforce this gate. The scheduler checks
+index. Check expiry against current database time after any row-lock
+wait, including when resuming a paused binding. Assign and BeginAction
+lock the trigger and attempt before comparing the exact dispatch time
+with both leases. The scheduler checks
 ActiveInTx before accepting an occurrence. A known failure closes the
 gate immediately on commit. Broker loss or removal of every reconciler
 lets the last lease expire after three intervals plus 30 seconds. The

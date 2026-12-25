@@ -57,7 +57,7 @@ func (s *Service) register(ctx context.Context, m mapping) error {
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE execution_triggers SET atom_until='-infinity',generation=generation+1,
  pending_generation=NULL,activation=CASE WHEN activation='pending' THEN 'draft' ELSE activation END
- WHERE tenant=$1 AND trigger_id=$2 AND (atom_until IS NULL OR NOT $3)`, m.Tenant, m.TriggerID, matches)
+ WHERE tenant=$1 AND trigger_id=$2 AND (atom_until IS NULL OR (NOT $3 AND atom_until>'-infinity'))`, m.Tenant, m.TriggerID, matches)
 	if err != nil {
 		return err
 	}
@@ -67,7 +67,7 @@ func (s *Service) register(ctx context.Context, m mapping) error {
 	}
 	if count > 0 || !matches {
 		if _, err = tx.ExecContext(ctx, `UPDATE execution_atom_bindings SET generation=generation+1,failure='conflict'
- WHERE tenant=$1 AND trigger_id=$2`, m.Tenant, m.TriggerID); err != nil {
+ WHERE tenant=$1 AND trigger_id=$2 AND failure<>'conflict'`, m.Tenant, m.TriggerID); err != nil {
 			return err
 		}
 	}
@@ -158,12 +158,10 @@ func (s *Service) observe(ctx context.Context, m mapping, id, target string) (o 
 	for param, src := range m.Fields {
 		t.Inputs[param] = execution.Mapping{Value: row[src]}
 	}
-	for _, op := range []authz.Operation{authz.Edit, authz.Activate} {
-		if err := s.auth.AuthorizeOrigin(bg, op, m.Tenant, m.TriggerID, actor); err != nil {
-			o.failure = reason(err)
+	if err := s.authorizeEditor(bg, m, actor); err != nil {
+		o.failure = reason(err)
 
-			return o
-		}
+		return o
 	}
 	o.install, err = s.registry.PrepareAtom(bg, o.snapshot)
 	if err != nil {
@@ -173,13 +171,28 @@ func (s *Service) observe(ctx context.Context, m mapping, id, target string) (o 
 	}
 	// Readiness may be slow. Check the scoped record again before publishing.
 	latest, err := s.get(bg, m, id)
-	if err != nil {
+	switch {
+	case err != nil:
 		o.failure = reason(err)
-	} else if !reflect.DeepEqual(row, latest) {
+	case !reflect.DeepEqual(row, latest):
 		o.failure = "changed"
+	default:
+		// Read access only establishes the current record. The editor's own
+		// grants may have changed while the worker was being verified.
+		o.failure = reason(s.authorizeEditor(bg, m, actor))
 	}
 
 	return o
+}
+
+func (s *Service) authorizeEditor(ctx context.Context, m mapping, actor string) error {
+	for _, op := range []authz.Operation{authz.Edit, authz.Activate} {
+		if err := s.auth.AuthorizeOrigin(ctx, op, m.Tenant, m.TriggerID, actor); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func (s *Service) refresh(ctx context.Context, m mapping, target string) error {

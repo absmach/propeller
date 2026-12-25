@@ -114,8 +114,11 @@ func (s *Service) commands(ctx context.Context, m mapping) error {
 	if err != nil {
 		return err
 	}
-	for range s.cfg.Pages {
-		query := map[string]any{"limit": s.cfg.PageSize, "filters": []map[string]string{{"field": m.Command.State, "op": "eq", "value": m.Command.Pending}}}
+	// Keep the reduced limit for this scan. A retry retains the cursor
+	// and costs at most floor(log2(pageSize)) additional calls per scan.
+	limit := s.cfg.PageSize
+	for pages := 0; pages < s.cfg.Pages; {
+		query := map[string]any{"limit": limit, "filters": []map[string]string{{"field": m.Command.State, "op": "eq", "value": m.Command.Pending}}}
 		if cursor != "" {
 			query["after"] = map[string]string{"id": cursor}
 		}
@@ -125,9 +128,15 @@ func (s *Service) commands(ctx context.Context, m mapping) error {
 			} `json:"items"`
 		}
 		if err := s.call(bg, m, "/app/list", query, &page); err != nil {
+			if errors.Is(err, errOversized) && limit > 1 {
+				limit /= 2
+
+				continue
+			}
+
 			return err
 		}
-		if page.Items == nil || len(page.Items) > s.cfg.PageSize {
+		if page.Items == nil || len(page.Items) > limit {
 			return execution.ErrInvalid
 		}
 		for _, item := range page.Items {
@@ -139,7 +148,8 @@ func (s *Service) commands(ctx context.Context, m mapping) error {
 			}
 			cursor = item.ID
 		}
-		if len(page.Items) < s.cfg.PageSize {
+		pages++
+		if len(page.Items) < limit {
 			cursor = ""
 		}
 		if _, err = s.db.ExecContext(ctx, `INSERT INTO execution_atom_cursors VALUES($1,$2,$3)

@@ -15,7 +15,10 @@ import (
 
 const invalid = "invalid"
 
-var errHidden = errors.New("missing or hidden")
+var (
+	errHidden    = errors.New("missing or hidden")
+	errOversized = errors.New("atom response too large")
+)
 
 type record map[string]jsontext.Value
 
@@ -59,7 +62,10 @@ func (s *Service) call(ctx context.Context, m mapping, path string, body map[str
 	}
 	const maxResponse = 2 << 20
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
-	if err != nil || len(data) > maxResponse || json.Unmarshal(data, out) != nil {
+	if len(data) > maxResponse {
+		return errOversized
+	}
+	if err != nil || json.Unmarshal(data, out) != nil {
 		return authz.ErrUnavailable
 	}
 
@@ -82,6 +88,8 @@ func reason(err error) string {
 	switch {
 	case err == nil:
 		return ""
+	case errors.Is(err, errOversized):
+		return "oversized"
 	case errors.Is(err, errHidden):
 		return "missing_or_hidden"
 	case errors.Is(err, authz.ErrUnauthorized), errors.Is(err, execution.ErrUnapproved):

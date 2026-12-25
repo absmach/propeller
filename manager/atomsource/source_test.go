@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -130,13 +131,18 @@ func TestSourceFences(t *testing.T) {
 	require.NoError(t, err)
 	svc := Service{db: db, registry: registry, log: slog.Default()}
 	m := mapping{Key: key, Binding: "rules", Model: "Setting", Rule: &rule{ID: uuid.NewString()}}
-	require.NoError(t, svc.register(ctx, m))
+	svc.cfg.Mappings = []mapping{m}
+	require.NoError(t, svc.Reserve(ctx))
+	require.NoError(t, svc.Reserve(ctx))
+	_, err = registry.Active(ctx, key)
+	require.ErrorIs(t, err, execution.ErrInactive)
 	_, err = registry.Save(ctx, key, 0, snap)
 	require.ErrorIs(t, err, execution.ErrConflict)
 	install, err := registry.PrepareAtom(ctx, snap)
 	require.NoError(t, err)
 	obs := observation{snapshot: snap, revision: 7, install: install}
 	require.NoError(t, svc.publish(ctx, m, 0, obs))
+	require.NoError(t, svc.Reserve(ctx))
 	require.NoError(t, svc.publish(ctx, m, 1, observation{failure: "unavailable"}))
 	require.ErrorIs(t, svc.publish(ctx, m, 1, obs), execution.ErrConflict)
 	_, err = registry.Active(ctx, key)
@@ -157,10 +163,15 @@ func TestSourceFences(t *testing.T) {
 	require.ErrorIs(t, err, execution.ErrInactive)
 	st, err = registry.Status(ctx, key)
 	require.NoError(t, err)
-	_, err = registry.SetLifecycle(ctx, key, st.Generation, execution.Active)
+	st, err = registry.SetLifecycle(ctx, key, st.Generation, execution.Active)
 	require.NoError(t, err)
-	_, err = db.ExecContext(ctx, `UPDATE execution_triggers SET atom_until=clock_timestamp()`)
+	st, err = registry.SetLifecycle(ctx, key, st.Generation, execution.Paused)
 	require.NoError(t, err)
+	expireDuringWait(t, db, func() { _, err = registry.SetLifecycle(ctx, key, st.Generation, execution.Active) })
+	require.ErrorIs(t, err, execution.ErrConflict)
+	st, err = registry.Status(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, execution.Paused, st.Lifecycle)
 	_, err = registry.Active(ctx, key)
 	require.ErrorIs(t, err, execution.ErrInactive)
 	state, err = Status(ctx, db, key)
@@ -179,7 +190,14 @@ func TestPreexistingBinding(t *testing.T) {
 	_, err = reg.Activate(ctx, key, st.Generation, 7)
 	require.NoError(t, err)
 	svc := Service{db: db, registry: reg}
-	require.NoError(t, svc.register(ctx, mapping{Key: key, Rule: &rule{ID: uuid.NewString()}}))
+	svc.cfg.Mappings = []mapping{{Key: key, Rule: &rule{ID: uuid.NewString()}}}
+	require.NoError(t, svc.Reserve(ctx))
+	first, err := reg.Status(ctx, key)
+	require.NoError(t, err)
+	require.NoError(t, svc.Reserve(ctx))
+	again, err := reg.Status(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, first, again)
 	state, err := Status(ctx, db, key)
 	require.NoError(t, err)
 	require.Equal(t, "conflict", state.Failure)
@@ -220,7 +238,31 @@ func TestSourceHoldFencesDispatchAndEffects(t *testing.T) {
 	run, err := store.Get(ctx, effects[0].RunID)
 	require.NoError(t, err)
 	require.NotNil(t, run.Action)
-	require.NoError(t, svc.publish(ctx, m, 1, observation{revision: 8, failure: invalid}))
+	in.EventID = uuid.NewString()
+	var delayed execution.Receipt
+	var assignErr, sendErr, activeErr, acceptErr error
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	expireDuringWait(t, db,
+		func() { assignErr = store.Assign(ctx, batch[1].Token, worker) },
+		func() { sendErr = store.BeginAction(ctx, effects[0].Token, run.Action.Key) },
+		func() { _, activeErr = execution.ActiveInTx(ctx, tx, key) },
+		func() { delayed, acceptErr = store.Accept(ctx, in, []string{key.TriggerID}) })
+	require.NoError(t, tx.Rollback())
+	require.ErrorIs(t, assignErr, execution.ErrInactive)
+	require.ErrorIs(t, sendErr, execution.ErrInactive)
+	require.ErrorIs(t, activeErr, execution.ErrInactive)
+	require.NoError(t, acceptErr)
+	require.NotEqual(t, uuid.Nil, delayed.ID)
+	require.Empty(t, delayed.Runs)
+	var dispatched int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM execution_attempts
+ WHERE finished_at IS NULL AND dispatched_at IS NOT NULL`).Scan(&dispatched))
+	require.Zero(t, dispatched)
+	// Restore the lease before testing an independent invalidation.
+	require.NoError(t, svc.publish(ctx, m, 1, observation{snapshot: snap, revision: 7, install: install}))
+	require.NoError(t, svc.publish(ctx, m, 2, observation{revision: 8, failure: invalid}))
 	require.ErrorIs(t, store.Assign(ctx, batch[1].Token, worker), execution.ErrInactive)
 	require.ErrorIs(t, store.BeginAction(ctx, effects[0].Token, run.Action.Key), execution.ErrInactive)
 	in.EventID = uuid.NewString()
@@ -246,4 +288,35 @@ func TestConfigTrust(t *testing.T) {
 	require.ErrorIs(t, c.validate(path), errConfig)
 	svc := Service{cfg: c}
 	require.Equal(t, []string{m.Tenant}, svc.Tenants())
+}
+
+// Assert that every operation is actually blocked before expiry. Release
+// the row only after the database clock crosses the lease boundary.
+func expireDuringWait(t *testing.T, db *sql.DB, ops ...func()) {
+	t.Helper()
+	ctx := t.Context()
+	_, err := db.ExecContext(ctx, `UPDATE execution_triggers SET atom_until=clock_timestamp()+interval '1 second'`)
+	require.NoError(t, err)
+	guard, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer func() { _ = guard.Rollback() }()
+	var pid int
+	require.NoError(t, guard.QueryRowContext(ctx, `SELECT pg_backend_pid() FROM execution_triggers FOR UPDATE`).Scan(&pid))
+	for _, op := range ops {
+		wg.Go(op)
+	}
+	require.Eventually(t, func() bool {
+		var count int
+
+		return db.QueryRowContext(ctx, `SELECT count(*) FROM pg_stat_activity CROSS JOIN execution_triggers
+ WHERE $1=ANY(pg_blocking_pids(pid)) AND query_start < atom_until`, pid).Scan(&count) == nil && count == len(ops)
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		var expired bool
+
+		return db.QueryRowContext(ctx, `SELECT clock_timestamp()>=atom_until FROM execution_triggers`).Scan(&expired) == nil && expired
+	}, 2*time.Second, 10*time.Millisecond)
+	require.NoError(t, guard.Commit())
 }

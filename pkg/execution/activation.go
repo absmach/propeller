@@ -106,14 +106,19 @@ func (r *PostgresRegistry) SetLifecycle(ctx context.Context, key Key, expectedGe
 		}
 	}
 
-	return scanStatus(r.db.QueryRowContext(ctx, `UPDATE execution_triggers
+	// A resume can wait behind a concurrent refresh. Evaluate the source
+	// lease only after locking the expected generation.
+	return scanStatus(r.db.QueryRowContext(ctx, `WITH locked AS MATERIALIZED (
+			SELECT atom_until FROM execution_triggers
+			WHERE tenant=$1 AND trigger_id=$2 AND generation=$3 FOR UPDATE
+		) UPDATE execution_triggers
 		SET generation = generation + 1, lifecycle = $4,
 			pending_generation = CASE WHEN $4 = 'retired' THEN NULL ELSE pending_generation END,
 			activation = CASE WHEN $4 = 'retired' AND activation = 'pending' THEN 'draft' ELSE activation END
 		WHERE tenant = $1 AND trigger_id = $2 AND generation = $3 AND (
 			($4 = 'paused' AND lifecycle IN ('draft', 'active')) OR
 			($4 = 'active' AND lifecycle = 'paused' AND active_revision IS NOT NULL
-				AND (atom_until IS NULL OR atom_until > statement_timestamp())) OR
+				AND (SELECT atom_until IS NULL OR atom_until > clock_timestamp() FROM locked)) OR
 			($4 = 'retired' AND lifecycle <> 'retired')
 		) RETURNING `+statusColumns, key.Tenant, key.TriggerID, expectedGeneration, state), ErrConflict)
 }

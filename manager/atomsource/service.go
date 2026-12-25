@@ -180,15 +180,26 @@ func (s *Service) listen(ctx context.Context) error {
 	}
 }
 
-// Start blocks until cancellation. Each reconnect establishes consumption
-// before reconciliation. Closing without an ack requeues unfinished work.
-func (s *Service) Start(ctx context.Context) error {
+// Reserve claims configuration keys without connecting to the broker.
+// Call after validating Tenants and before exposing operator routes.
+// Repeated calls and retries after a partial reservation are safe.
+func (s *Service) Reserve(ctx context.Context) error {
 	for _, m := range s.cfg.Mappings {
 		if m.Rule != nil {
 			if err := s.register(ctx, m); err != nil {
 				return errors.New("atom binding registration failed")
 			}
 		}
+	}
+
+	return nil
+}
+
+// Start blocks until cancellation. Each reconnect establishes consumption
+// before reconciliation. Closing without an ack requeues unfinished work.
+func (s *Service) Start(ctx context.Context) error {
+	if err := s.Reserve(ctx); err != nil {
+		return err
 	}
 	for ctx.Err() == nil {
 		if err := s.listen(ctx); err != nil && ctx.Err() == nil {
