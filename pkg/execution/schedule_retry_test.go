@@ -63,9 +63,57 @@ func TestScheduleAuthorizationBacklog(t *testing.T) {
 	require.Zero(t, tick(t, recovered, healthy, at.Add(time.Minute)).Selected)
 }
 
+func TestScheduleSourceHold(t *testing.T) {
+	t.Parallel()
+	for _, failure := range []string{"not_ready", "unavailable", "changed", "", "disabled"} {
+		t.Run("source_"+failure, func(t *testing.T) {
+			t.Parallel()
+			ctx, at := t.Context(), eight()
+			db, _, _, cfg := scheduleFixture(t)
+			m := scheduler(t, db, cfg)
+			before := saveSchedule(t, m, cfg, at.Add(-time.Minute))
+			_, err := db.ExecContext(ctx, `WITH binding AS (
+				INSERT INTO execution_atom_bindings (tenant, trigger_id, binding, model, key_field, failure)
+				VALUES ($1,$2,'source','Rule','id',$3) RETURNING tenant, trigger_id
+			) UPDATE execution_triggers t SET atom_until='-infinity' FROM binding b
+			WHERE (t.tenant,t.trigger_id)=(b.tenant,b.trigger_id)`, cfg.Tenant, cfg.TriggerID, failure)
+			require.NoError(t, err)
+			batch, err := m.Tick(ctx, cfg.Tenant, 1, at)
+			require.Empty(t, batch.Accepted)
+			if failure == "disabled" {
+				require.NoError(t, err)
+				require.Equal(t, 1, batch.Gaps)
+				require.Zero(t, batch.Deferred)
+
+				return
+			}
+			require.ErrorIs(t, err, execution.ErrNotReady)
+			require.Equal(t, 1, batch.Deferred)
+			require.Zero(t, batch.Gaps)
+			require.Zero(t, batch.Claimed)
+			held, err := m.Status(ctx, cfg.Tenant, cfg.ID)
+			require.NoError(t, err)
+			before.RetryAt = at.Add(5 * time.Second)
+			require.Equal(t, before, held)
+			require.Zero(t, tick(t, m, cfg, at.Add(time.Second)).Selected)
+
+			// Refresh the source and restart after the missed minute.
+			_, err = db.ExecContext(ctx, `UPDATE execution_atom_bindings SET failure='';
+				UPDATE execution_triggers SET atom_until='infinity'`)
+			require.NoError(t, err)
+			restarted := scheduler(t, db, cfg)
+			recovered := tick(t, restarted, cfg, at.Add(5*time.Minute))
+			require.Len(t, recovered.Accepted, 1)
+			run := get(t, store(t, db), recovered.Accepted[0])
+			require.Equal(t, "occurrence:2026-01-02T08:00:00Z", run.EventID)
+			require.Zero(t, tick(t, m, cfg, at.Add(6*time.Minute)).Selected)
+		})
+	}
+}
+
 func TestScheduleLifecycleDuringOutage(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"paused", "superseded"} {
+	for _, mode := range []string{"paused", "superseded", "superseded-held"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			ctx, at := t.Context(), eight()
@@ -89,6 +137,13 @@ func TestScheduleLifecycleDuringOutage(t *testing.T) {
 					require.NoError(t, err)
 					_, err = r.Activate(ctx, cfg.Key, draft.Generation, s.Trigger.Revision)
 					require.NoError(t, err)
+					if mode == "superseded-held" {
+						// A hold on the replacement must not revive the old schedule.
+						_, err = db.ExecContext(ctx, `INSERT INTO execution_atom_bindings
+							(tenant,trigger_id,binding,model,key_field,failure)
+							VALUES ($1,$2,'source','Rule','id','unavailable')`, cfg.Tenant, cfg.TriggerID)
+						require.NoError(t, err)
+					}
 				}
 
 				return errors.New("provider down")

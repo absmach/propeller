@@ -7,12 +7,12 @@ import (
 	"time"
 )
 
-const scheduleAuthRetry = 5 * time.Second
+const scheduleRetryDelay = 5 * time.Second
 
 // ScheduleBatch reports the bounded scan and confirmed commits. OldestDue is
 // zero for an empty scan. Claimed counts advanced deadlines. Quarantined
 // and Retired count newly blocked rows. Deferred counts schedules waiting
-// for authorization retry. Gaps counts intervals.
+// for authorization or source recovery. Gaps counts intervals.
 type ScheduleBatch struct {
 	Selected, Claimed, Gaps, Denied int
 	Quarantined, Retired, Deferred  int
@@ -149,13 +149,15 @@ func (w *scheduleWork) prepare(ctx context.Context, auth ScheduleAuthorizer) err
 func (w *scheduleWork) commit(ctx context.Context, tx *sql.Tx, batch *ScheduleBatch, prepErr error) error {
 	var lifecycle Lifecycle
 	var resumed sql.NullTime
+	var sameRevision bool
 	retry := sql.NullTime{Time: w.RetryAt, Valid: !w.RetryAt.IsZero()}
-	err := tx.QueryRowContext(ctx, `SELECT t.lifecycle,t.resumed_at FROM execution_schedules s
+	err := tx.QueryRowContext(ctx, `SELECT t.lifecycle,t.resumed_at,t.active_revision IS NOT DISTINCT FROM s.revision
+        FROM execution_schedules s
         JOIN execution_triggers t USING (tenant,trigger_id)
         WHERE s.tenant=$1 AND s.schedule_id=$2 AND s.generation=$3 AND s.next_due=$4
         AND s.retry_at IS NOT DISTINCT FROM $5 AND s.blocked_at IS NULL
         FOR UPDATE OF s SKIP LOCKED FOR SHARE OF t`,
-		w.Tenant, w.ID, w.Generation, w.NextDue, retry).Scan(&lifecycle, &resumed)
+		w.Tenant, w.ID, w.Generation, w.NextDue, retry).Scan(&lifecycle, &resumed, &sameRevision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -175,6 +177,12 @@ func (w *scheduleWork) commit(ctx context.Context, tx *sql.Tx, batch *ScheduleBa
 	switch {
 	case errors.Is(err, ErrInvalid):
 		return w.block(ctx, tx, batch, ScheduleInvalid)
+	case lifecycle == Active && !sameRevision && errors.Is(err, ErrHeld):
+		err = w.skipAll(ctx, tx, batch, "superseded")
+	case lifecycle == Active && errors.Is(err, ErrHeld):
+		// ErrHeld also matches ErrInactive. Only an active trigger can
+		// recover from a source outage without an operator resume.
+		return w.deferPoll(ctx, tx, batch)
 	case errors.Is(err, ErrInactive):
 		err = w.skipAll(ctx, tx, batch, "inactive")
 	case err != nil:
@@ -184,12 +192,7 @@ func (w *scheduleWork) commit(ctx context.Context, tx *sql.Tx, batch *ScheduleBa
 	case active.Trigger.RunAs != w.Principal || active.Trigger.Source != w.source():
 		return w.block(ctx, tx, batch, ScheduleInvalid)
 	case w.needsRetry(resumed):
-		// Commit only the retry deadline. No run, gap or durable permission
-		// decision is made until every eligible check has a definite answer.
-		batch.Deferred++
-
-		return changed(tx.ExecContext(ctx, `UPDATE execution_schedules SET retry_at=$3
-            WHERE tenant=$1 AND schedule_id=$2`, w.Tenant, w.ID, w.now.Add(scheduleAuthRetry)))
+		return w.deferPoll(ctx, tx, batch)
 	default:
 		err = w.record(ctx, tx, batch, resumed)
 	}
@@ -201,6 +204,15 @@ func (w *scheduleWork) commit(ctx context.Context, tx *sql.Tx, batch *ScheduleBa
 
 	return changed(tx.ExecContext(ctx, `UPDATE execution_schedules SET next_due=$3,evaluated_at=$4,retry_at=NULL
         WHERE tenant=$1 AND schedule_id=$2`, w.Tenant, w.ID, w.next, w.now))
+}
+
+// Keep the original deadline and commit no occurrence, gap or permission
+// decision until the next poll can recheck the source and authorization.
+func (w *scheduleWork) deferPoll(ctx context.Context, tx *sql.Tx, batch *ScheduleBatch) error {
+	batch.Deferred++
+
+	return changed(tx.ExecContext(ctx, `UPDATE execution_schedules SET retry_at=$3
+        WHERE tenant=$1 AND schedule_id=$2`, w.Tenant, w.ID, w.now.Add(scheduleRetryDelay)))
 }
 
 // The locked row leaves the due index in the same commit as its gap.

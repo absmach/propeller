@@ -70,7 +70,11 @@ cutoff matter. Provider failures cannot prevent inactive or superseded gaps.
 
 An explicit invocation denial (`execution.ErrUnapproved`) records a denied
 gap. A missing decision or any other provider error for an eligible instant
-defers that schedule as a unit. The Manager commits only a retry deadline
+defers that schedule as a unit. The same rule applies when the current
+active revision is waiting for an Atom refresh after an expired lease,
+a changed record, an unavailable source or a worker readiness failure.
+An explicit pause or disabled rule still records an inactive gap.
+The Manager commits only a retry deadline
 five seconds after the poll time. It reports `ErrNotReady` and increments
 `ScheduleBatch.Deferred`. Other schedules can still commit in the same poll.
 The original `NextDue`, generation and identities stay pinned. The next
