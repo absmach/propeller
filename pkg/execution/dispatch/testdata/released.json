@@ -1,0 +1,41 @@
+{
+  "request": {
+    "version": 1,
+    "requestId": "1a91ad4c-2166-4a28-8f91-93f976f7662a",
+    "method": "release",
+    "workerId": "worker-a",
+    "deployment": {
+      "tenant": "warehouse-a",
+      "taskId": "25d00500-f645-4629-a741-380b7d028da9",
+      "function": {
+        "id": "threshold-v3",
+        "digest": "sha256:fc857a493a708bba3ca3cf68a26fd3ade8d91dbb6c07b0a65ddfbb340aa73511",
+        "export": "evaluate",
+        "interfaceVersion": "threshold@1.0.0",
+        "inputs": [
+          {
+            "name": "reading",
+            "type": "f64"
+          },
+          {
+            "name": "limit",
+            "type": "f64"
+          }
+        ],
+        "result": "bool",
+        "allowedImports": [],
+        "pool": "reviewed",
+        "limits": {
+          "deadlineMs": 2000,
+          "hostCallMs": 100,
+          "memoryBytes": 16777216,
+          "tableElements": 1024,
+          "instances": 4,
+          "inputBytes": 4096,
+          "resultBytes": 64
+        }
+      }
+    }
+  },
+  "status": "released"
+}
