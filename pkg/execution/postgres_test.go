@@ -465,3 +465,55 @@ func TestPostgresRollbackAcrossFunctionVersions(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, next, outstanding)
 }
+
+func TestApprovalRevokedDuringReadiness(t *testing.T) {
+	t.Parallel()
+	ctx, db := t.Context(), database(t)
+	first, next := example(t), example(t)
+	key := first.Trigger.Key
+	c := catalog{key: approval(first)}
+	r := registry(t, db, c, ready)
+	st := publish(t, r, 0, first)
+
+	next.Trigger.Revision++
+	next.Trigger.OnTrue.OutputID = "alarm-2"
+	grants := approval(first)
+	grants.Actions = append(grants.Actions, *next.Trigger.OnTrue)
+	c[key] = grants
+	st, err := r.Save(ctx, key, st.Generation, next)
+	require.NoError(t, err)
+	finish := pendingCheck(t, db, c, key, st)
+	c[key] = approval(first)
+	require.ErrorIs(t, finish(), execution.ErrUnapproved)
+	st, err = r.Status(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, first.Trigger.Revision, st.ActiveRevision)
+	require.Equal(t, execution.ActivationFailed, st.Activation)
+	require.Equal(t, "unapproved", st.Failure)
+
+	st, err = r.SetLifecycle(ctx, key, st.Generation, execution.Paused)
+	require.NoError(t, err)
+	revoking := registry(t, db, c, func(ctx context.Context, tenant, taskID string, f execution.FunctionVersion) (execution.Confirmation, error) {
+		delete(c, key)
+
+		return ready(ctx, tenant, taskID, f)
+	})
+	_, err = revoking.SetLifecycle(ctx, key, st.Generation, execution.Active)
+	require.ErrorIs(t, err, execution.ErrUnapproved)
+	_, err = r.Active(ctx, key)
+	require.ErrorIs(t, err, execution.ErrInactive)
+}
+
+func TestPostgresRejectsNULBeforePersistence(t *testing.T) {
+	t.Parallel()
+	s := example(t)
+	key := s.Trigger.Key
+	s.Function.Inputs[0].Type = execution.String
+	s.Trigger.Inputs["reading"] = execution.Mapping{Value: jsontext.Value(`"private-field\u0000"`)}
+	r := registry(t, database(t), catalog{key: approval(s)}, ready)
+	_, err := r.Save(t.Context(), key, 0, s)
+	require.ErrorIs(t, err, execution.ErrInvalid)
+	require.NotContains(t, err.Error(), "private-field")
+	_, err = r.Status(t.Context(), key)
+	require.ErrorIs(t, err, execution.ErrNotFound)
+}

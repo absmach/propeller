@@ -66,7 +66,9 @@ func (r *PostgresRegistry) check(ctx context.Context, key Key, s Snapshot) error
 		return ErrMismatch
 	}
 
-	return nil
+	// The worker check may outlive a catalog grant. Both publication and
+	// resume must still be approved when the readiness response arrives.
+	return r.validate(ctx, key, s)
 }
 
 // Persist only stable reason codes, never provider errors or arguments.

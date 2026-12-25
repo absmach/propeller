@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strings"
 )
 
 const (
@@ -173,6 +174,11 @@ func scalar(raw jsontext.Value, typ ValueType) (any, error) {
 	var value any
 	if len(raw) > maxPayloadBytes || !typ.valid() || scalarTypes[raw.Kind()] != typ || json.Unmarshal(raw, &value) != nil {
 		return nil, fmt.Errorf("%w: expected bounded scalar", ErrInvalid)
+	}
+	// PostgreSQL cannot decode NUL in JSON strings and can echo the
+	// offending argument in its error context. Reject it before storage.
+	if str, ok := value.(string); ok && strings.IndexByte(str, 0) >= 0 {
+		return nil, fmt.Errorf("%w: unsupported string character", ErrInvalid)
 	}
 	if n, ok := value.(float64); ok && math.IsInf(n, 0) {
 		return nil, fmt.Errorf("%w: non-finite number", ErrInvalid)
