@@ -17,23 +17,27 @@ type Observations struct {
 	RetentionHeadroom *int64
 }
 
-// Use the queue's eligibility clock. Paused/retired and source-held work
-// cannot be dispatched. Leased, delayed and uncertain work is not due work.
-const queueMetrics = `WITH eligible AS (
- SELECT tenant,trigger_id FROM execution_triggers t
+// A source hold stops dispatch but preserves an active schedule's deadline.
+// Keep those occurrences visible even while the scheduler backs off.
+const queueMetrics = `WITH active AS (
+ SELECT tenant,trigger_id,
+ COALESCE((to_jsonb(t)->>'atom_until')::timestamptz,'infinity') <= statement_timestamp() AS held
+ FROM execution_triggers t
  WHERE tenant=$1 AND lifecycle='active'
- AND COALESCE((to_jsonb(t)->>'atom_until')::timestamptz,'infinity') > statement_timestamp()
 ), due AS (
- SELECT r.receipt_id,r.tenant FROM execution_runs r JOIN eligible USING(tenant,trigger_id)
- WHERE r.tenant=$1 AND r.due_at<=statement_timestamp()
+ SELECT r.receipt_id,r.tenant FROM execution_runs r JOIN active USING(tenant,trigger_id)
+ WHERE r.tenant=$1 AND NOT active.held AND r.due_at<=statement_timestamp()
+), overdue AS (
+ SELECT active.held FROM execution_schedules s JOIN active USING(tenant,trigger_id)
+ WHERE s.tenant=$1 AND s.next_due<statement_timestamp() AND s.blocked_at IS NULL
 )
 SELECT count(*),
  extract(epoch FROM statement_timestamp()-min(i.event_time)),
  (SELECT extract(epoch FROM min(purge_after)-statement_timestamp()) FROM execution_receipts WHERE tenant=$1 AND purge_after IS NOT NULL),
  (SELECT avg(extract(epoch FROM finished_at-created_at)) FROM execution_runs WHERE tenant=$1 AND finished_at IS NOT NULL),
  (SELECT count(*) FROM execution_actions WHERE tenant=$1 AND state='uncertain'),
- (SELECT count(*) FROM execution_schedules s JOIN eligible USING(tenant,trigger_id)
- WHERE s.tenant=$1 AND s.next_due<statement_timestamp() AND s.blocked_at IS NULL),
+ (SELECT count(*) FROM overdue),
+ (SELECT count(*) FROM overdue WHERE held),
  (SELECT count(*) FROM execution_schedules WHERE tenant=$1 AND blocked_at IS NOT NULL)
  FROM due JOIN execution_receipts i USING(tenant,receipt_id)`
 
@@ -56,9 +60,9 @@ const sourceLag = `SELECT max(abs(b.desired_revision-CASE WHEN t.atom_until>stat
 type measurements struct {
 	Observations
 
-	backlog, uncertain, overdue, blocked      int64
-	timeouts, denied, responding              int64
-	oldest, retention, latency, lag, upstream sql.NullFloat64
+	backlog, uncertain, overdue, heldOverdue, blocked int64
+	timeouts, denied, responding                      int64
+	oldest, retention, latency, lag, upstream         sql.NullFloat64
 }
 
 func (s *service) Metrics(ctx context.Context) (prometheus.Gatherer, error) {
@@ -74,7 +78,9 @@ func (s *service) Metrics(ctx context.Context) (prometheus.Gatherer, error) {
 	defer cancel()
 	var m measurements
 	db := s.cfg.DB
-	if err := db.QueryRowContext(ctx, queueMetrics, tenant).Scan(&m.backlog, &m.oldest, &m.retention, &m.latency, &m.uncertain, &m.overdue, &m.blocked); err != nil {
+	if err := db.QueryRowContext(ctx, queueMetrics, tenant).Scan(
+		&m.backlog, &m.oldest, &m.retention, &m.latency, &m.uncertain, &m.overdue, &m.heldOverdue, &m.blocked,
+	); err != nil {
 		return nil, err
 	}
 	if err := db.QueryRowContext(ctx, attemptMetrics, tenant).Scan(&m.timeouts, &m.denied, &m.responding); err != nil {
@@ -133,6 +139,7 @@ func (m measurements) registry() *prometheus.Registry {
 	gauge("denied_actions", "Retained apply attempts with a denied outcome.", float64(m.denied))
 	gauge("uncertain_deliveries", "Actions awaiting independent reconciliation.", float64(m.uncertain))
 	gauge("overdue_schedules", "Active unblocked schedules past the intended instant, including retry backoff.", float64(m.overdue))
+	gauge("source_held_overdue_schedules", "Overdue schedules waiting for an Atom source lease.", float64(m.heldOverdue))
 	gauge("blocked_schedules", "Quarantined schedules requiring attention.", float64(m.blocked))
 	gauge("responding_workers", "Distinct workers returning successful computations over the last five minutes.", float64(m.responding))
 	known("ready_workers", m.ReadyWorkers != nil)
