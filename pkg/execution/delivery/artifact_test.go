@@ -165,3 +165,31 @@ func TestFailedUploadAndCleanup(t *testing.T) {
 	require.Len(t, entries, 1)
 	require.Equal(t, execution.Confirmed, a.Lookup(ctx, e))
 }
+
+func TestCleanupRetainsOrphanUntilDirectorySync(t *testing.T) {
+	t.Parallel()
+	ctx, db, cfg := t.Context(), database(t), config()
+	a, dir := artifact(t, db, cfg, "text/csv", func(context.Context, actions.Effect, io.Writer) error { return nil })
+	id, attempt := uuid.New(), uuid.New()
+	_, err := db.ExecContext(ctx, `INSERT INTO execution_artifacts
+		(tenant,destination,delivery_key,media_type,request_digest,attempt,expires_at,object_id)
+		VALUES ($1,$2,$3,'text/csv',$4,$5,now()-interval '1 second',$6)`,
+		cfg.Tenant, cfg.Name, effect(cfg).Key, make([]byte, 32), attempt, id)
+	require.NoError(t, err)
+	path := filepath.Join(dir, attempt.String()+"-"+id.String())
+	require.NoError(t, os.WriteFile(path, []byte("partial"), 0o600))
+	// Allow unlink but deny opening the directory for fsync.
+	require.NoError(t, os.Chmod(dir, 0o300))
+	defer func() { require.NoError(t, os.Chmod(dir, 0o700)) }()
+	if f, err := os.Open(dir); err == nil {
+		require.NoError(t, f.Close())
+		t.Skip("directory read permission is not enforced")
+	}
+	_, err = a.Cleanup(ctx, 1)
+	require.ErrorIs(t, err, delivery.ErrUnavailable)
+	require.NoFileExists(t, path)
+	require.NoError(t, os.Chmod(dir, 0o700))
+	n, err := a.Cleanup(ctx, 1)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+}

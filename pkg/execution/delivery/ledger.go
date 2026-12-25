@@ -51,7 +51,7 @@ func (b binding) recorded(ctx context.Context, e actions.Effect, digest []byte) 
 	}
 
 	// Proof of non-acceptance covers only the recorded attempt.
-	if outcome == execution.NotSent && attempt != e.AttemptID {
+	if (outcome == execution.NotSent || outcome == execution.Refused) && attempt != e.AttemptID {
 		return execution.Unknown, false
 	}
 

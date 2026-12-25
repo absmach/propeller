@@ -85,11 +85,15 @@ func (s *Stream) Lookup(ctx context.Context, e actions.Effect) execution.Deliver
 	if err != nil {
 		return execution.Unknown
 	}
-	if status, ok := s.recorded(ctx, e, digest); ok && (status == execution.Confirmed || status == execution.NotSent) {
-		return status
+	status, ok := s.recorded(ctx, e, digest)
+	if !ok {
+		return execution.Unknown
+	}
+	if status == execution.Refused {
+		return execution.NotSent
 	}
 
-	return execution.Unknown
+	return status
 }
 
 // Only first-hop publishing is supported. In addition to the dedicated

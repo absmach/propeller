@@ -98,7 +98,8 @@ func (ps *pubsub) Publish(ctx context.Context, topic string, msg any) error {
 		return errPublishTimeout
 	}
 
-	return nil
+	// Completion also signals asynchronous failures while awaiting PUBACK.
+	return token.Error()
 }
 
 func (ps *pubsub) Subscribe(ctx context.Context, topic string, handler Handler) error {

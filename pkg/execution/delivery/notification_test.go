@@ -351,3 +351,36 @@ func TestTrustedReportComposition(t *testing.T) {
 	require.Equal(t, execution.Confirmed, reg.Adapter.Lookup(ctx, e))
 	require.Equal(t, int32(1), posts.Load())
 }
+
+func TestWebhookRefusalEvidence(t *testing.T) {
+	t.Parallel()
+	ctx, db, cfg := t.Context(), database(t), config()
+	e := effect(cfg)
+	var calls atomic.Int32
+	ep := endpoint(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, e.Key, r.Header.Get("Idempotency-Key"))
+		if calls.Add(1) == 1 {
+			_, _ = fmt.Fprintf(w, `{"deliveryId":%q,"outcome":"refused"}`, e.Key)
+
+			return
+		}
+		confirm(w, r)
+	})
+	n, err := delivery.NewWebhook(db, cfg, ep, nil)
+	require.NoError(t, err)
+	require.Equal(t, execution.Refused, n.Send(ctx, e))
+
+	// A restart cannot turn a rejection into an automatic retry.
+	again, err := delivery.NewWebhook(db, cfg, ep, nil)
+	require.NoError(t, err)
+	require.Equal(t, execution.Unknown, again.Lookup(ctx, retry(e)))
+	mismatch := e
+	mismatch.Fields = map[string]jsontext.Value{"window": []byte("42")}
+	require.Equal(t, execution.Unknown, again.Lookup(ctx, mismatch))
+	require.Equal(t, execution.NotSent, again.Lookup(ctx, e))
+	require.Equal(t, execution.Refused, again.Send(ctx, e))
+	require.Equal(t, int32(1), calls.Load())
+	require.Equal(t, execution.Confirmed, again.Send(ctx, retry(e)))
+	require.Equal(t, int32(2), calls.Load())
+}

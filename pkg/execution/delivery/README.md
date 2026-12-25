@@ -113,8 +113,9 @@ temporary objects or a public bucket URL.
 
 Run `Cleanup(ctx, limit)` periodically with a batch of 1 to 64. Abandoned
 uploads become eligible after ten minutes. A database claim makes an orphan
-ineligible for promotion before unlinking it. Failed cleanup can resume after
-restart. Keep winners and delivery evidence through the entire replay horizon,
+ineligible for promotion before unlinking it. Cleanup syncs the directory
+before deleting the orphan row, including on retry after an interrupted unlink.
+Keep winners and delivery evidence through the entire replay horizon,
 including after input receipt cleanup. Plan private storage capacity and
 coordinate any later retirement with application reference retention.
 
@@ -170,6 +171,10 @@ produce `unknown`. A negative search cannot prove non-acceptance.
   Scan can use a matching local confirmation or a positive gateway GET to
   reconcile the execution action. Lookup is read-only, so a late GET leaves
   the original send reservation fenced even after execution succeeds.
+* If a crash interrupts completion after a refusal, lookup uses the durable
+  refusal as proof of non-acceptance only for the matching request and attempt.
+  Reconciliation records a failed action that requires an authorized manual
+  retry. A refusal from another attempt cannot clear uncertainty.
 * For an unresolved row, pause the trigger, drain and fence all writers,
   including any provider queues. Record the tenant, run, generation, action
   UUID, logical key and attempt in a restricted incident record. Check the

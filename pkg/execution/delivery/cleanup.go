@@ -26,6 +26,10 @@ func (a *Artifact) remove(ctx context.Context, o object) error {
 	if err := a.root.Remove(o.name()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return ErrUnavailable
 	}
+	// Even a missing file can be the result of an earlier unsynced unlink.
+	if err := a.syncBucket(); err != nil {
+		return err
+	}
 	_, err := a.db.ExecContext(ctx, `DELETE FROM execution_artifacts
 		WHERE tenant=$1 AND destination=$2 AND object_id=$3 AND state='orphan'`,
 		a.cfg.Tenant, a.cfg.Name, o.id)

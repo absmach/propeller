@@ -93,3 +93,45 @@ func TestFirstHopOnly(t *testing.T) {
 	require.Equal(t, execution.Unknown, stream.Send(ctx, retry(lost)))
 	require.Equal(t, 2, calls)
 }
+
+func TestStreamRefusalEvidence(t *testing.T) {
+	t.Parallel()
+	ctx, db, cfg := t.Context(), database(t), config()
+	e := effect(cfg)
+	store, err := execution.NewPostgresStore(db)
+	require.NoError(t, err)
+	_, err = store.Accept(ctx, execution.Input{
+		Tenant: e.Tenant, Source: e.Source, EventID: e.EventID, Actor: e.Actor,
+		TraceID: e.TraceID, EventTime: time.Now(), Payload: []byte(`{"value":97}`),
+	}, nil)
+	require.NoError(t, err)
+
+	var checks, published int
+	cfg.Authorize = func(_ context.Context, access delivery.Access) error {
+		if access.Operation == delivery.Publish {
+			checks++
+			if checks == 2 { // authorization revoked after reservation
+				return delivery.ErrDenied
+			}
+		}
+
+		return nil
+	}
+	p := publisher(func(context.Context, string, any) error {
+		published++
+
+		return nil
+	})
+	stream, err := delivery.NewStream(db, cfg, "target", p)
+	require.NoError(t, err)
+	require.Equal(t, execution.Refused, stream.Send(ctx, e))
+
+	// Restart after the refusal was persisted but before FinishAction.
+	again, err := delivery.NewStream(db, cfg, "target", p)
+	require.NoError(t, err)
+	require.Equal(t, execution.Unknown, again.Lookup(ctx, retry(e)))
+	require.Equal(t, execution.NotSent, again.Lookup(ctx, e))
+	require.Zero(t, published)
+	require.Equal(t, execution.Confirmed, again.Send(ctx, retry(e)))
+	require.Equal(t, 1, published)
+}

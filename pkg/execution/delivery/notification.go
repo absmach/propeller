@@ -133,7 +133,8 @@ func (n *Notification) Send(ctx context.Context, e actions.Effect) execution.Del
 }
 
 // Lookup is read-only. An absent record, denial or negative provider search
-// cannot exclude a delayed submission. Only a matching receipt can settle it.
+// cannot exclude a delayed submission. A recorded refusal proves only that
+// the exact attempt was not accepted. A new send requires manual retry.
 func (n *Notification) Lookup(ctx context.Context, e actions.Effect) execution.Delivery {
 	ctx, cancel := context.WithTimeout(ctx, n.cfg.Timeout)
 	defer cancel()
@@ -148,14 +149,12 @@ func (n *Notification) Lookup(ctx context.Context, e actions.Effect) execution.D
 	switch status {
 	case execution.Confirmed:
 		return execution.Confirmed
-	case execution.NotSent:
+	case execution.NotSent, execution.Refused:
 		return execution.NotSent
 	case execution.Unknown:
 		if n.lookup && n.request(ctx, http.MethodGet, e.Key, nil).outcome == execution.Confirmed {
 			return execution.Confirmed
 		}
-	case execution.Refused:
-		return execution.Unknown
 	}
 
 	return execution.Unknown

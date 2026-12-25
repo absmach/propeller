@@ -304,6 +304,17 @@ func (a *Artifact) upload(ctx context.Context, e actions.Effect, o *object) erro
 	if f.Close() != nil {
 		return ErrUnavailable
 	}
+	if err := a.syncBucket(); err != nil {
+		return err
+	}
+	o.Size = a.maxBytes - u.remaining
+	o.SHA256 = hex.EncodeToString(u.hash.Sum(nil))
+	_, err = a.read(ctx, *o)
+
+	return err
+}
+
+func (a *Artifact) syncBucket() error {
 	dir, err := a.root.Open(".")
 	if err != nil {
 		return ErrUnavailable
@@ -312,9 +323,6 @@ func (a *Artifact) upload(ctx context.Context, e actions.Effect, o *object) erro
 	if dir.Sync() != nil {
 		return ErrUnavailable
 	}
-	o.Size = a.maxBytes - u.remaining
-	o.SHA256 = hex.EncodeToString(u.hash.Sum(nil))
-	_, err = a.read(ctx, *o)
 
-	return err
+	return nil
 }
