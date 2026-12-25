@@ -198,6 +198,21 @@ def test(work, http, mqtt, secret, db):
         data = post("/graphql", {"query": revoke, "variables": {"id": worker, "cid": key_id}}, token)
         assert data["data"]["revokeCredential"]
 
+    # Resume an incomplete enrollment with an extra key and a previously
+    # committed grant. Neither credential may reach the control channel.
+    other = extra_key()
+    enrolling = before.replace(state["components"][-1]["credential_id"], "")
+    inventory.write_text(interrupted(enrolling, "pending", accounts["proplet-2"]["api_key"]))
+    provision(refused=True)
+    assert not (directory / "proplet-2.toml").exists()
+    assert count("propeller_channel_participants") == 2
+    check(work, mqtt, accounts["proplet-2"], allowed=False)
+    remove_extra(other)
+    provision()
+    assert inventory.read_text() == before
+    check(work, mqtt, accounts["proplet-2"])
+    print("PASS incomplete enrollment removes access until credential drift is resolved")
+
     other = extra_key()
     provision("rotate", "proplet-2", refused=True)
     assert inventory.read_text() == before
@@ -207,7 +222,14 @@ def test(work, http, mqtt, secret, db):
     remove_extra(other)
     # A still-unconfirmed create must not automatically mint another key.
     provision(refused=True)
+    # The one-slot recovery must leave another pending operation untouched.
+    pending_manager = inventory.read_text().replace('phase = "ready"', 'phase = "revoke"', 1)
+    inventory.write_text(pending_manager)
     provision("--retry-issuance", "proplet-2")
+    manager_slot = tomllib.loads(inventory.read_text())["components"][0]
+    assert manager_slot["label"] == "manager" and manager_slot["phase"] == "revoke"
+    assert credentials("manager") == accounts["manager"]
+    check(work, mqtt, accounts["manager"])
     current = credentials("proplet-2")
     # Rewind after revoking the old credential but before saving ready.
     inventory.write_text(interrupted(before, "rotate", current["api_key"]))

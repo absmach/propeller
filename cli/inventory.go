@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/absmach/propeller/pkg/atomsdk"
 	"github.com/google/uuid"
@@ -134,6 +135,27 @@ func (d *inventory) syncComponent(ctx context.Context, s *atomsdk.Session, file 
 	if err := s.EnsureService(ctx, d.TenantID, c.EntityID, c.Name, external, c.Phase == pending); err != nil {
 		return err
 	}
+	err := d.reconcileCredential(ctx, s, file, path, c, retry)
+	if err == nil || c.Phase != pending {
+		return err
+	}
+	// The grant may have committed even when its response was lost. Fail
+	// closed on incomplete enrollment, without touching ready deployments.
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 75*time.Second)
+	defer cancel()
+	unassign := s.SetParticipant(cleanup, d.TenantID, d.ChannelID, c.EntityID, false)
+	if unassign != nil {
+		unassign = fmt.Errorf("channel access removal unconfirmed, inspect Atom before resuming: %w", unassign)
+	}
+	remove := os.Remove(path)
+	if errors.Is(remove, os.ErrNotExist) {
+		remove = nil
+	}
+
+	return errors.Join(err, unassign, remove)
+}
+
+func (d *inventory) reconcileCredential(ctx context.Context, s *atomsdk.Session, file, path string, c *component, retry bool) error {
 	keys, err := s.ActiveKeys(ctx, c.EntityID)
 	if err != nil {
 		return err
@@ -154,7 +176,13 @@ func (d *inventory) syncComponent(ctx context.Context, s *atomsdk.Session, file 
 		if err := s.AddTenantMember(ctx, d.TenantID, c.EntityID); err != nil {
 			return err
 		}
+		if err := verifyActiveKeys(ctx, s, c.EntityID, key.CredentialID); err != nil {
+			return err
+		}
 		if err := s.SetParticipant(ctx, d.TenantID, d.ChannelID, c.EntityID, true); err != nil {
+			return err
+		}
+		if err := verifyActiveKeys(ctx, s, c.EntityID, key.CredentialID); err != nil {
 			return err
 		}
 	}
@@ -166,7 +194,7 @@ func (d *inventory) syncComponent(ctx context.Context, s *atomsdk.Session, file 
 			return err
 		}
 	}
-	if c.Phase != ready {
+	if c.Phase == rotate {
 		if err := verifyActiveKeys(ctx, s, c.EntityID, key.CredentialID); err != nil {
 			return err
 		}

@@ -170,3 +170,22 @@ func TestReconcileKeySetAtIssuance(t *testing.T) {
 		})
 	}
 }
+
+func TestResumeSkipsReadyPrefix(t *testing.T) {
+	t.Parallel()
+	d := inventory{}
+	d.add(manager, "")
+	d.ensureProplets(39)
+	for i := range d.Components {
+		d.Components[i].Phase = ready
+	}
+	require.Len(t, d.selected(provision, nil, ""), 40)
+	last := d.find("proplet-39")
+	last.Phase = pending
+	// Revisiting 39 ready slots before this one exhausted the default
+	// 120-request window on every attempt.
+	require.Equal(t, []*component{last}, d.selected(provision, nil, ""))
+	d.find(manager).Phase = rotate
+	require.Equal(t, []*component{last}, d.selected(provision, nil, last.Label))
+	require.Equal(t, []*component{d.find(manager), last}, d.selected(provision, nil, ""))
+}

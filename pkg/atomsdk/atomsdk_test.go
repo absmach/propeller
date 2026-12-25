@@ -213,3 +213,35 @@ func (tc participantCase) participants(t *testing.T, tenant, channel, member str
 		}
 	}))
 }
+
+func TestRateLimitOnlyRetriesReads(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/login" {
+			fmt.Fprint(w, `{"token":"operator"}`)
+
+			return
+		}
+		if calls.Add(1) == 2 {
+			fmt.Fprint(w, `{"data":{"credentials":{"items":[]}}}`)
+
+			return
+		}
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+	s, err := atomsdk.New(atomsdk.Config{AtomURL: server.URL}).Login(t.Context(), "admin", "secret")
+	require.NoError(t, err)
+	entity := uuid.NewString()
+	_, err = s.ActiveKeys(t.Context(), entity)
+	require.NoError(t, err)
+	require.Equal(t, int32(2), calls.Load())
+	_, err = s.CreateSharedKey(t.Context(), entity, "test-key")
+	require.ErrorContains(t, err, "429")
+	require.Equal(t, int32(3), calls.Load())
+	_, err = s.ActiveKeys(t.Context(), entity)
+	require.ErrorContains(t, err, "429")
+	require.Equal(t, int32(6), calls.Load())
+}

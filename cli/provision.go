@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 
 	"github.com/absmach/propeller/pkg/atomsdk"
@@ -224,17 +225,7 @@ func (d *inventory) apply(ctx context.Context, s *atomsdk.Session, file, command
 			return err
 		}
 	}
-	for i := range d.Components {
-		c := &d.Components[i]
-		if len(args) > 0 && args[0] != c.Label {
-			continue
-		}
-		if command != provision && c.Phase == ready {
-			continue
-		}
-		if c.Phase == revoked && command != revoke {
-			continue
-		}
+	for _, c := range d.selected(command, args, retryIssuance) {
 		if err := d.syncComponent(ctx, s, file, c, retryIssuance == c.Label); err != nil {
 			return fmt.Errorf("%s: %w", c.Label, err)
 		}
@@ -244,4 +235,28 @@ func (d *inventory) apply(ctx context.Context, s *atomsdk.Session, file, command
 	}
 
 	return nil
+}
+
+func (d *inventory) selected(command string, args []string, retryIssuance string) []*component {
+	var slots []*component
+	// Resume pending operations without revisiting the entire ready prefix.
+	// A clean inventory still supports full verification and file restoration.
+	resuming := slices.ContainsFunc(d.Components, func(c component) bool {
+		return c.Phase == pending || c.Phase == rotate || c.Phase == revoke
+	})
+	for i := range d.Components {
+		c := &d.Components[i]
+		if (len(args) > 0 && args[0] != c.Label) || (retryIssuance != "" && retryIssuance != c.Label) {
+			continue
+		}
+		if c.Phase == ready && (resuming || command != provision) {
+			continue
+		}
+		if c.Phase == revoked && command != revoke {
+			continue
+		}
+		slots = append(slots, c)
+	}
+
+	return slots
 }

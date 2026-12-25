@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -307,6 +308,10 @@ func (s *Session) participant(ctx context.Context, tenant, channel, entity strin
 	}
 }
 
+type rateLimitError struct{ delay time.Duration }
+
+func (*rateLimitError) Error() string { return "unexpected Atom HTTP status 429" }
+
 func (s *Session) post(ctx context.Context, path string, payload, out any) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -327,6 +332,13 @@ func (s *Session) post(ctx context.Context, path string, payload, out any) error
 	defer resp.Body.Close()
 	// Neither HTTP nor GraphQL error text is safe to print. Servers may
 	// reflect variables, including keys and the login secret.
+	if resp.StatusCode == http.StatusTooManyRequests {
+		// Atom returns a delta in seconds. Refuse to wait for unbounded
+		// periods or spin on malformed responses.
+		if seconds, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && seconds >= 0 && seconds <= 60 {
+			return &rateLimitError{delay: time.Duration(seconds) * time.Second}
+		}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("unexpected Atom HTTP status %d", resp.StatusCode)
 	}
@@ -342,8 +354,21 @@ func (s *Session) gql(ctx context.Context, op, query string, vars fields, out an
 		Data   map[string]json.RawMessage
 		Errors []struct{ Extensions struct{ Code string } }
 	}
-	if err := s.post(ctx, "/graphql", fields{"query": query, "variables": vars}, &response); err != nil {
-		return fmt.Errorf("%s: %w", op, err)
+	for attempt := 0; ; attempt++ {
+		err := s.post(ctx, "/graphql", fields{"query": query, "variables": vars}, &response)
+		if err == nil {
+			break
+		}
+		// Never replay a mutation, including an ambiguous key creation.
+		var limited *rateLimitError
+		if !strings.HasPrefix(query, "query(") || attempt >= 2 || !errors.As(err, &limited) {
+			return fmt.Errorf("%s: %w", op, err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(limited.delay):
+		}
 	}
 	if len(response.Errors) != 0 {
 		switch code := response.Errors[0].Extensions.Code; code {

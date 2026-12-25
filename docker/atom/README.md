@@ -154,8 +154,18 @@ rerun `provision`. Atom assigns a new ID on every create. The CLI will not
 issue a second key automatically. Only after verifying in Atom that the
 previous request ended without creating a key, run
 `./build/cli provision --retry-issuance proplet-1 -f docker/config.toml`,
-substituting the affected slot. After rate limiting, wait for the window to
-reset before retrying.
+substituting the affected slot. That flag targets only the named slot.
+Plain `provision` resumes all incomplete slots first. Run it again after
+completion to verify every ready slot or restore a lost file. On an incomplete
+initial enrollment the CLI attempts to remove channel access and the local
+file. If cleanup fails, check the assignment in Atom before proceeding.
+Use a single credential administrator per deployment. Atom grants access
+by entity, so every key on that entity shares the same rights.
+
+On HTTP 429 the CLI waits for Atom's numeric `Retry-After` for reads
+(up to 60 seconds, twice per request). Mutations are never replayed
+automatically on error. Wait for the rate window to reset before resuming.
+For an ambiguous create follow the recovery steps above.
 
 Dedicated service accounts must have no unrelated credentials. Investigate
 any unexpected key before removing it through Atom. Revocation removes the
