@@ -143,7 +143,7 @@ func (a *Authority) inspect(ctx context.Context, bearer string) (Identity, error
 	var state struct {
 		Identity
 
-		Active    bool       `json:"active"`
+		Active    *bool      `json:"active"`
 		ExpiresAt *time.Time `json:"expires_at"`
 	}
 	if err := a.call(ctx, bearer, "/auth/introspect", nil, &state); err != nil {
@@ -151,7 +151,10 @@ func (a *Authority) inspect(ctx context.Context, bearer string) (Identity, error
 	}
 	// V2 normally omits expiry and rejects expired or revoked tokens with
 	// HTTP 401. Never infer a tenant from a platform session.
-	if !state.Active || !validID(state.Subject) || !validID(state.Tenant) ||
+	if state.Active == nil {
+		return Identity{}, ErrUnavailable
+	}
+	if !*state.Active || !validID(state.Subject) || !validID(state.Tenant) ||
 		(state.ExpiresAt != nil && !time.Now().Before(*state.ExpiresAt)) {
 		return Identity{}, ErrUnauthorized
 	}
@@ -227,7 +230,12 @@ func (a *Authority) checker(ctx context.Context, t *tenant) (Access, error) {
 	if err := a.call(ctx, c.bearer, "/graphql", in, &out); err != nil {
 		return Access{}, err
 	}
-	if len(out.Errors) != 0 || len(out.Data.Roles) != 1 || out.Data.Roles[0] != t.CheckerRole {
+	// A missing or partial GraphQL result is not evidence that a role
+	// was removed. Only a successful role list can definitively deny.
+	if len(out.Errors) != 0 || out.Data.Roles == nil {
+		return Access{}, ErrUnavailable
+	}
+	if len(out.Data.Roles) != 1 || out.Data.Roles[0] != t.CheckerRole {
 		return Access{}, execution.ErrUnapproved
 	}
 	id := Identity{Tenant: t.ID, Subject: t.Checker.Subject}

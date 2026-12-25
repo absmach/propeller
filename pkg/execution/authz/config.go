@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"slices"
 	"time"
+
+	"github.com/absmach/propeller/pkg/execution"
 )
 
 // Operation identifies the gate, independently of the application's Cedar
@@ -66,14 +68,15 @@ type key struct {
 type rule struct {
 	key
 
-	Actor      permission `json:"actor,omitzero"`
-	RunAs      string     `json:"runAs,omitempty"`
-	Principal  permission `json:"principal,omitzero"`
-	Service    string     `json:"service,omitempty"`
-	Permission permission `json:"permission,omitzero"`
-	Task       string     `json:"task,omitempty"`
-	Workers    []string   `json:"workers,omitempty"`
-	Schedule   string     `json:"schedule,omitempty"`
+	Actor      permission        `json:"actor,omitzero"`
+	RunAs      string            `json:"runAs,omitempty"`
+	Principal  permission        `json:"principal,omitzero"`
+	Service    string            `json:"service,omitempty"`
+	Permission permission        `json:"permission,omitzero"`
+	Task       string            `json:"task,omitempty"`
+	Workers    []string          `json:"workers,omitempty"`
+	Schedule   string            `json:"schedule,omitempty"`
+	Source     *execution.Source `json:"source,omitempty"`
 }
 
 func (op Operation) operator() bool {
@@ -94,7 +97,7 @@ func (r rule) valid(tenantID string) bool {
 	if r.Op != Apply && (r.Template != "" || r.Output != "") {
 		return false
 	}
-	if r.Op != Invoke && (r.Task != "" || len(r.Workers) != 0 || r.Schedule != "") {
+	if r.Op != Invoke && (r.Task != "" || len(r.Workers) != 0 || r.Schedule != "" || r.Source != nil) {
 		return false
 	}
 
@@ -118,6 +121,42 @@ func (r rule) validTargets() bool {
 	default:
 		return false
 	}
+}
+
+// Only deployment-approved ingress bindings can supply a non-interactive
+// actor. Permissions for the consuming service and the origin are separate.
+func (r rule) sourceOperation() Operation {
+	switch r.Source.Type {
+	case "atom":
+		return ReadConfig
+	case "stream":
+		return Consume
+	default:
+		return ""
+	}
+}
+
+func (t *tenant) linked(r *rule) bool {
+	if r.Op == Apply {
+		// The durable actor is a subject, not the admitting bearer. An
+		// on-behalf check must never ask for additional actor privileges.
+		// Enforce this for every possible output of every revision.
+		invoke := t.rules[key{Op: Invoke, ID: r.ID}]
+
+		return r.RunAs == invoke.RunAs && r.Actor == invoke.Actor
+	}
+	if r.Source == nil {
+		return true
+	}
+	op := r.sourceOperation()
+	if _, ok := t.rules[key{Op: op, ID: r.Source.Binding}]; !ok || r.Schedule != "" {
+		return false
+	}
+	if op == Consume {
+		return r.Source.Channel == r.Actor.Record && r.Actor.Action == "publish"
+	}
+
+	return op == ReadConfig && r.Source.Channel == ""
 }
 
 func (t *tenant) index() error {
@@ -155,8 +194,7 @@ func (t *tenant) index() error {
 		t.rules[r.key] = *r
 	}
 	for i := range t.Rules {
-		r := &t.Rules[i]
-		if r.Op == Apply && t.rules[key{Op: Invoke, ID: r.ID}].RunAs != r.RunAs {
+		if !t.linked(&t.Rules[i]) {
 			return errConfig
 		}
 	}

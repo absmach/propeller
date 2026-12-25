@@ -109,7 +109,7 @@ def application_broker(work, grpc, mqtt, stream):
     (work / "application.yaml").write_text(yaml.safe_dump(cfg))
 
 
-def check_stream(work, stream, topic, readings):
+def check_stream(work, stream, topic, readings, publisher):
     tls = ssl.create_default_context(cafile=str(work / "ca.crt"))
     tls.load_cert_chain(work / "reader.crt", work / "reader.key")
     params = pika.ConnectionParameters("127.0.0.1", stream, ssl_options=pika.SSLOptions(tls, "127.0.0.1"),
@@ -121,9 +121,12 @@ def check_stream(work, stream, topic, readings):
         for i, expected in enumerate(readings):
             method, props, body = next(messages)
             assert method and body == expected and props.headers["x-source-topic"] == topic
+            assert props.headers["protocol"] == "mqtt" and props.headers["external_id"] == publisher
             assert int(props.headers["x-stream-offset"]) == i
             ch.basic_ack(method.delivery_tag)
         ch.cancel()
+        (work / "publisher-id").write_text(props.headers["external_id"])
+        (work / "channel-id").write_text(props.headers["x-source-topic"].split("/")[3])
 
 
 def schema(work):
@@ -131,14 +134,15 @@ def schema(work):
     shutil.copytree(fixture.ROOT / "docker/atom", app, ignore=shutil.ignore_patterns("migrations", "*.tests.toml"))
     folder = app / "schema"
     platform = folder / "platform.cedarschema"
-    roles = ["checker", "reader", "writer", "runner", "operator", "sensor", "observer"]
+    roles = ["checker", "reader", "writer", "runner", "operator", "sensor", "observer", "scheduler", "consumer"]
     platform.write_text(platform.read_text().replace("  propeller: Role,", "  propeller: Role,\n" +
                         "".join(f"  {role}: Role,\n" for role in roles)))
     (folder / "propeller.cedarschema").write_text("""
 entity Telemetry in [Tenant] { tenant: Tenant, name: String };
-action "publish", "subscribe" appliesTo { principal: [Device], resource: [Telemetry] };
+action "publish", "subscribe" appliesTo { principal: [Device, ServiceAccount], resource: [Telemetry] };
 entity AppRule in [Tenant] { tenant: Tenant, name: String };
 entity Alarm in [Tenant] { tenant: Tenant, name: String };
+entity WorkRequest in [Tenant] { tenant: Tenant, creator: ServiceAccount };
 """)
     (folder / "propeller.cedar").write_text("""
 permit (principal is Human, action in [Action::"create",Action::"read"], resource is AppRule)
@@ -151,12 +155,18 @@ permit (principal is Device, action == Action::"publish", resource is Telemetry)
 when { principal in resource.tenant.sensor };
 permit (principal is Device, action == Action::"subscribe", resource is Telemetry)
 when { principal in resource.tenant.observer };
+permit (principal is ServiceAccount, action == Action::"subscribe", resource is Telemetry)
+when { principal in resource.tenant.consumer };
 permit (principal is ServiceAccount, action == Action::"check_access", resource is Tenant)
 when { principal in resource.checker };
 permit (principal is ServiceAccount, action == Action::"read", resource is AppRule)
-when { principal in resource.tenant.operator || principal in resource.tenant.reader || principal in resource.tenant.runner };
+when { principal in resource.tenant.operator || principal in resource.tenant.reader || principal in resource.tenant.runner || principal in resource.tenant.scheduler };
 permit (principal is ServiceAccount, action == Action::"update", resource is AppRule)
 when { principal in resource.tenant.operator || principal in resource.tenant.writer };
+permit (principal is ServiceAccount, action == Action::"create", resource is WorkRequest)
+when { principal in resource.tenant.operator && resource.creator == principal };
+permit (principal is ServiceAccount, action == Action::"read", resource is WorkRequest)
+when { principal in resource.tenant.reader };
 permit (principal is ServiceAccount, action in [Action::"create",Action::"read"], resource is Alarm)
 when { principal in resource.tenant.writer };
 """)
@@ -175,15 +185,22 @@ def exercise(work, control, control_admin, mqtt, mqtt5, manager, app_url, admin,
         update = dict(read, action="update")
         rules = [dict(op="admin", id=tenant, actor=update), dict(op="list", id=tenant, actor=read)]
         for op in ["edit", "activate", "pause", "retry", "cancel", "history"]:
-            rules.append(dict(op=op, id="trigger", actor=read if op == "history" else update))
+            rules.append(dict(op=op, id="trigger", actor=read if op in ("history", "edit", "retry") else update))
+        if not number:
+            channel = request(app_url, "/app/create", dict(tenant_id=tid, model="Telemetry",
+                              values={"name":"sensor"}), admin, 201)["id"]
         cfg = dict(id=tenant, checkerRole="checker", services=[], rules=rules)
-        for role in (["checker", "operator"] if number else ["checker", "operator", "runner", "reader", "writer"]):
+        for role in (["checker", "operator"] if number else ["checker", "operator", "runner", "reader", "writer", "scheduler", "consumer"]):
             name = role + str(number)
             eid = entity(app_url, admin, tenant, role)
             subjects[name] = eid
             scopes = [dict(model="AppRule", action=op, tenantId=tenant, recordId=record)
-                      for op in {"reader":["read"],"runner":["read"],"writer":["update"],
-                                 "operator":["read","update"],"checker":[]}[role]]
+                      for op in {"reader":["read"],"runner":["read"],"scheduler":["read"],"writer":["update"],
+                                 "operator":["read","update"],"checker":[], "consumer":[]}[role]]
+            if role in ("reader", "operator"):
+                scopes.append(dict(model="WorkRequest", action="read" if role == "reader" else "create", tenantId=tenant))
+            if role == "consumer":
+                scopes.append(dict(model="Telemetry", action="subscribe", tenantId=tenant, recordId=channel))
             if role == "writer":
                 scopes.extend(dict(model="Alarm", action=op, tenantId=tenant) for op in ["read", "create"])
             create = "($i:CreateAccessTokenInput!){createAccessToken(input:$i){credentialId token}}"
@@ -202,16 +219,33 @@ def exercise(work, control, control_admin, mqtt, mqtt5, manager, app_url, admin,
             else:
                 cfg["services"].append(account)
         if not number:
-            pair = dict(id="trigger", actor=read, runAs=subjects["runner0"], principal=read)
-            rules.extend([dict(pair, op="invoke", workers=["worker"], task="compute"),
-                          dict(pair, op="apply", template="output-v1", output="event",
-                               service=subjects["writer0"], permission=update),
-                          dict(op="readConfig", id="trigger", service=subjects["reader0"], permission=read)])
+            (work / "limited").write_text(tokens["limited"]["token"])
+            pair = dict(actor=update, runAs=subjects["runner0"], principal=read)
+            for key, origin in [("trigger", dict(schedule="daily")),
+                                ("command", dict(source=dict(type="atom", binding="requests")))]:
+                rules.extend([dict(pair, id=key, op="invoke", workers=["worker"], task="compute", **origin),
+                              dict(pair, id=key, op="apply", template="output-v1", output="event",
+                                   service=subjects["writer0"], permission=update)])
+            rules.extend([dict(op="invoke", id="reading", workers=["worker"], task="compute",
+                               source=dict(type="stream", binding="readings", channel=channel),
+                               actor=dict(model="Telemetry", action="publish", record=channel),
+                               runAs=subjects["runner0"], principal=read),
+                          dict(op="consume", id="readings", service=subjects["consumer0"],
+                               permission=dict(model="Telemetry", action="subscribe", record=channel)),
+                          dict(op="configureSchedule", id="daily", actor=read),
+                          dict(op="poll", id=tenant, service=subjects["scheduler0"], permission=read),
+                          dict(op="readConfig", id="requests", service=subjects["reader0"], permission=read)])
         tenants.append(cfg)
 
     (work / "actor-id").write_text(subjects["operator0"])
     policy = work / "policy.json"
     policy.write_text(json.dumps(dict(atomURL=app_url, tenants=tenants)))
+    # Original regression. The subject may update but the limited token may
+    # only read. There can be no path from a read admission to an update effect.
+    unsafe = json.loads(policy.read_text())
+    invocation = next(r for r in unsafe["tenants"][0]["rules"] if r["op"] == "invoke")
+    invocation["actor"]["action"] = "read"
+    (work / "unsafe.json").write_text(json.dumps(unsafe))
     http = port()
     env = dict(PATH=os.environ["PATH"], HOME=str(work), MANAGER_TENANT_ID=tid, MANAGER_ENTITY_ID=manager["entity_id"],
                MANAGER_CHANNEL_ID=manager["channel_id"], MANAGER_API_KEY=manager["api_key"],
@@ -236,24 +270,15 @@ def exercise(work, control, control_admin, mqtt, mqtt5, manager, app_url, admin,
 
         group = dict(tenant_id=tid, writes=[dict(op="create", model="Alarm", values={"name": "forbidden"})])
         request(app_url, "/app/write", group, tokens["reader0"]["token"], status=403)
-        live = dict(os.environ, PROPELLER_AUTH_TEST_DIR=str(work))
-        live.pop("PROPELLER_AUTH_TEST_REVOKED", None)
-        check = ["go", "test", "-count=1", "-run", "^TestLiveAuthority$", "./pkg/execution/authz"]
-        subprocess.run(check, env=live, cwd=fixture.ROOT, check=True, timeout=120)
-        assert gql(app_url, admin, "($id:ID!){disableEntity(id:$id){id status}}",
-                   id=subjects["operator0"])["status"] == "inactive"
-        subprocess.run(check, env=dict(live, PROPELLER_AUTH_TEST_REVOKED="1"), cwd=fixture.ROOT, check=True, timeout=120)
-        request(base, "/tasks", token=operator, status=401)
-        alarms = request(app_url, "/app/list", dict(tenant_id=tid, model="Alarm"), tokens["writer0"]["token"])
-        assert len(alarms["items"]) == 1
-        assert gql(app_url, admin, "($id:ID!){revokeAccessToken(credentialId:$id)}",
-                   id=tokens["writer0"]["credentialId"])
-        request(app_url, "/app/write", group, tokens["writer0"]["token"], status=401)
-        print("PASS real Cedar checks, service separation, reauthorization after actor disablement")
-
+        # No AMQP envelope. The application records the authenticated creator
+        # immutably. The scoped reader can recover that identity after loss.
+        command = dict(tenant_id=tid, model="WorkRequest", values={"creator":subjects["operator0"]})
+        request(app_url, "/app/create", command, tokens["limited"]["token"], status=403)
+        forged = dict(command, values={"creator":subjects["runner0"]})
+        request(app_url, "/app/create", forged, operator, status=403)
+        request(app_url, "/app/create", command, operator, status=201)
         sensor = mqtt_account(app_url, admin, tid, "sensor","device")
         observer = mqtt_account(app_url, admin, tid, "observer", "device")
-        channel = request(app_url, "/app/create", dict(tenant_id=tid, model="Telemetry", values={"name":"sensor"}), admin, 201)["id"]
         topic = f"m/{tid}/c/{channel}/readings/temperature"
         control_topic = f"m/{tid}/c/{manager['channel_id']}/control/invoke"
         outsider = mqtt_account(control, control_admin, tid, "member","service")
@@ -273,8 +298,30 @@ def exercise(work, control, control_admin, mqtt, mqtt5, manager, app_url, admin,
                 assert header[0] == 0x30 and header[1] < 128
                 frame = sub.recv(header[1], socket.MSG_WAITALL)
                 assert frame.startswith(field(topic)) and frame.endswith(reading)
-        check_stream(work, stream, topic, readings)
+        check_stream(work, stream, topic, readings, sensor["entity_id"])
         print("PASS application device denied control CONNECT, nonparticipant denied PUB/SUB, telemetry isolated")
+
+        live = dict(os.environ, PROPELLER_AUTH_TEST_DIR=str(work),
+                    PROPELLER_EXECUTION_TEST_DSN=f"postgres://propeller:{db['PGPASSWORD']}@127.0.0.1:{db['PGPORT']}/manager")
+        live.pop("PROPELLER_AUTH_TEST_REVOKED", None)
+        check = ["go", "test", "-count=1", "-run"]
+        subprocess.run([*check, "^Test(LiveAuthority|ScheduleAuthorizationRecovery)$", "./pkg/execution/authz"],
+                       env=live, cwd=fixture.ROOT, check=True, timeout=120)
+        print("PASS scheduler defers checker outages and records a denied gap for a revoked runner")
+        for subject in [subjects["operator0"], sensor["entity_id"]]:
+            assert gql(app_url, admin, "($id:ID!){disableEntity(id:$id){id status}}",
+                       id=subject)["status"] == "inactive"
+        subprocess.run([*check, "^TestLiveAuthority$", "./pkg/execution/authz"],
+                       env=dict(live, PROPELLER_AUTH_TEST_REVOKED="1"), cwd=fixture.ROOT, check=True, timeout=120)
+        request(base, "/tasks", token=operator, status=401)
+        alarms = request(app_url, "/app/list", dict(tenant_id=tid, model="Alarm"), tokens["writer0"]["token"])
+        assert len(alarms["items"]) == 1
+        assert gql(app_url, admin, "($id:ID!){revokeAccessToken(credentialId:$id)}",
+                   id=tokens["writer0"]["credentialId"])
+        request(app_url, "/app/write", group, tokens["writer0"]["token"], status=401)
+        print("PASS scoped tokens for one actor, direct admission, retry and schedule scope")
+        print("PASS immutable command creator, broker-verified publisher, revocation and service separation")
+
     log = (work / "manager.log").read_text()
     assert not any(item["token"] in log for item in tokens.values())
 

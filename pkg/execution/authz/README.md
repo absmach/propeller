@@ -58,9 +58,20 @@ IDs further qualify each action rule.
 | `history`, `retry`, `cancel` | Trigger from stored run | Specific caller grant for this trigger and command |
 | `invoke` | Trigger | Actor may originate this work and the bound principal may run it on the configured task and eligible worker |
 | `apply` | Trigger, template and output | Recheck invocation, then actor, principal and dedicated writer for this destination |
-| `readConfig`, `consume` | Assigned configuration or source binding | Dedicated scoped service grant for each class |
+| `readConfig`, `consume` | Source binding ID | Dedicated scoped reader or consumer for this binding |
 | `configureSchedule`, `inspectSchedule` | Schedule | Caller grant. Configuration also checks edit and invocation on the bound trigger |
 | `poll` | Tenant UUID | Scoped scheduler may enumerate due work. Each occurrence separately checks its actor, principal and schedule binding |
+
+For each trigger, **every** `apply` rule must use the same `runAs` and the
+exact same actor model, record and action as `invoke`. Manager rejects a
+mismatch at load, even on an alternate output or a different revision.
+For example, accepting a read token for invocation and later checking the
+actor's broader update rights would let that token cause a write. Choose
+an origin grant that authorizes the complete operation. The runner and
+writer still need their separate destination permissions. Use distinct
+trigger IDs for different origin grants. Keep each ID's permission stable
+across policy changes and restarts while runs or schedules can resume.
+Drain or cancel existing work before repurposing a mapping.
 
 Give one dedicated service per tenant an **unscoped** Atom API token and
 exactly the role configured as `checkerRole`. On pinned Atom V2 a scoped
@@ -104,7 +115,7 @@ a trusted certificate. HTTP is accepted only on numeric loopback for tests.
     "rules": [
       {"op":"admin","id":"11111111-1111-4111-8111-111111111111",
        "actor":{"model":"Deployment","record":"66666666-6666-4666-8666-666666666666","action":"administer"}},
-      {"op":"readConfig","id":"rule-42","service":"44444444-4444-4444-8444-444444444444",
+      {"op":"readConfig","id":"requests","service":"44444444-4444-4444-8444-444444444444",
        "permission":{"model":"Rule","record":"77777777-7777-4777-8777-777777777777","action":"read"}},
       {"op":"invoke","id":"rule-42","task":"task-1","workers":["worker-1"],
        "actor":{"model":"Channel","record":"88888888-8888-4888-8888-888888888888","action":"publish"},
@@ -130,7 +141,11 @@ a trusted certificate. HTTP is accepted only on numeric loopback for tests.
   the authenticated tenant for all storage reads, including lookups by
   UUID. Require `List` before paging, then `AuthorizeRun(ctx, History, run)`
   on **each** returned row before exposing metadata, counts or cursors.
-  For a command load the same tenant-keyed run and use `Retry` or `Cancel`.
+  For retry and cancellation load the tenant-keyed run and use
+  `AuthorizeRun`. A bare `Authorize(ctx, Retry, ...)` always denies. A retry
+  by the original actor checks invocation with the current caller token
+  as well as the retry grant. A separately authorized operator can retry
+  a device run without changing either pinned identity.
 * Create a separate `Authority.Background(ctx, tenant)` from the Manager
   loop for each trusted tenant. This context cannot act as an operator.
   Check `AuthorizeService` before a protected read and `AuthorizeOrigin`
@@ -141,11 +156,16 @@ a trusted certificate. HTTP is accepted only on numeric loopback for tests.
   rights. Token-only restrictions must already pass at synchronous
   admission. Disable the subject or revoke its Cedar grant to stop
   previously accepted work.
-* Use `AuthorizeInvocation` for admission and pass `a.AuthorizeDispatch`
-  to [dispatch.New](../dispatch/README.md). The dispatcher verifies the
-  pinned version and worker. Pass the same authority to `NewScheduler`
-  and set `schedule` on that trigger's invoke rule to the exact schedule ID.
+* For **direct admission** use `AuthorizeInvocation(ctx, key, actor, principal)`
+  with the authenticated caller context. A background context cannot
+  make that request. Pass the same authority to `NewScheduler` and set
+  `schedule` on that trigger's invoke rule to the exact schedule ID.
+  Schedule configuration checks the caller's own token for invocation.
   No system user, worker, scheduler or broker credential supplies `runAs`.
+* Pass `a.AuthorizeDispatch` to [dispatch.New](../dispatch/README.md) for
+  **every** dispatch, including source, schedule, retry and resumed work.
+  The dispatcher verifies the pinned revision, component and worker.
+  The authority rechecks current actor and runner grants.
 * Use `AuthorizeAction(ctx, run)` immediately before an effect or a
   reconciliation read. It returns an opaque `Access`. Construct a fresh
   `Access.Request(ctx, "/app/write", body)` with a trusted template or use
@@ -154,10 +174,51 @@ a trusted certificate. HTTP is accepted only on numeric loopback for tests.
   check cannot close a race between checking and sending. Protect strict
   revision and cancellation prerequisites at the destination transaction.
 * Treat every error as a refusal to proceed. `ErrUnavailable` denotes an
-  indeterminate decision. Retry the check before doing work. Rotate token
-  files by atomic replacement and restart for policy changes. Audit logs
+  indeterminate decision. Retry the check before doing work. GraphQL errors
+  or absent role results defer a scheduled occurrence. An explicit role
+  mismatch or revoked credential returns `execution.ErrUnapproved` from
+  `AuthorizeSchedule`, so the scheduler records a denied gap for that
+  occurrence. HTTP authentication retains `authz.ErrUnauthorized`.
+  Rotate token files by atomic replacement and restart for policy changes.
+  Audit logs
   record operation and decision with hashed scope identifiers, without
   bearer tokens, payloads, raw provider responses or private results.
+
+## Trusted source admission
+
+Only a trusted source adapter can use
+`AuthorizeInput(background, trigger, input)`. Supply the reviewed trigger
+revision and verified event metadata, including tenant, source, event ID
+and actor. The gate requires an exact `invoke.source` match, the approved
+principal and any configured output grant. A source and a schedule cannot
+share an invoke rule. For both source types, the service rule ID is
+`input.Source.Binding`. The rule points to a fixed permission record.
+An event ID or a command record ID never selects the service grant.
+
+* For Atom commands, set `"source":{"type":"atom","binding":"requests"}`
+  and use the matching `readConfig` rule. Require an application-owned
+  command type whose create permission authorizes the command and whose
+  Cedar policy enforces `resource.creator == principal` at creation.
+  Protect creator and command semantics against later edits. A restricted
+  tenant reader can then recover the immutable creator from an authenticated
+  `/app/list` snapshot after AMQP loss, even without an envelope. Reject
+  missing or conflicting origin evidence. Never accept an actor assertion
+  from arbitrary application data or route a synchronous caller through
+  this adapter. The authority rechecks the creator's current invoke grant.
+* For streams, use a source such as
+  `"source":{"type":"stream","binding":"readings","channel":"88888888-8888-4888-8888-888888888888"}`
+  with a dedicated `consume` rule for `readings`. Bind the actor's
+  `publish` permission to that channel. Authorize the consumer once before
+  each bounded batch with `AuthorizeService`. Require broker authentication
+  and channel ACLs. Validate broker-supplied publisher identity, tenant,
+  topic and event identity on each message. Never trust payload fields or
+  client-controlled headers. Match through the local index and validate
+  matches against the database. Call `AuthorizeInput` on matched work only,
+  outside database locks, before dispatch. It rechecks the service and
+  origin grants. Unmatched readings require no per-reading Atom call.
+
+These checks do not replace `AuthorizeDispatch` or `AuthorizeAction`.
+Recheck current rights at those boundaries even after recovery.
 
 ## Control isolation and verification
 
@@ -176,7 +237,12 @@ Run the focused Go checks and isolated integration test from the repository
 root. Use PostgreSQL tools, OpenSSL, Python with PyYAML and pika, the
 [Atom and CLI prerequisites](../../../docker/atom/README.md), a matching
 Proton binary and both pinned FluxMQ binaries. Use a temporary directory
-owned by the test user.
+owned by the test user. The live fixture runs a PostgreSQL scheduler
+regression with injected authority failures. It also checks two scopes for
+one Atom subject, immutable command recovery, broker publisher identity and
+revocation. To run the scheduler regression separately set
+`PROPELLER_EXECUTION_TEST_DSN` to a disposable PostgreSQL database where the
+test can create a temporary schema.
 
 ```sh
 go test -race ./pkg/execution/authz ./manager/api ./manager/middleware ./cmd/manager

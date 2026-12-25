@@ -148,11 +148,15 @@ func (a *Authority) actor(ctx context.Context, t *tenant, s session, actor strin
 	return a.check(ctx, s.bearer, id, p)
 }
 
-// Authorize gates operator requests. For run reads and commands use the
-// trigger ID from a tenant-keyed lookup, never an ID supplied alongside the
-// run by a client. A List decision alone grants no access to any row.
+// Authorize gates operator requests. Retry requires the stored run and
+// must use AuthorizeRun. A List decision alone grants no access to a row.
 func (a *Authority) Authorize(ctx context.Context, op Operation, tenantID, id string) error {
 	caller, _ := Caller(ctx)
+	if op == Retry {
+		a.audit(ctx, key{Op: op, ID: id}, caller, "", execution.ErrUnapproved)
+
+		return execution.ErrUnapproved
+	}
 
 	return a.operator(ctx, op, tenantID, id, caller.Subject, false)
 }
@@ -161,14 +165,26 @@ func (a *Authority) Authorize(ctx context.Context, op Operation, tenantID, id st
 // inherits its trigger's operator policy. Never pair a requested run ID with
 // a client-selected trigger or expose data before this check.
 func (a *Authority) AuthorizeRun(ctx context.Context, op Operation, run execution.Run) error {
-	if run.ID == uuid.Nil || (op != History && op != Retry && op != Cancel) {
-		caller, _ := Caller(ctx)
+	caller, _ := Caller(ctx)
+	if run.ID == uuid.Nil || (op != History && op != Retry && op != Cancel) || (op == Retry && !validID(run.Actor)) {
 		a.audit(ctx, key{Op: op, ID: run.ID.String()}, caller, "", execution.ErrUnapproved)
 
 		return execution.ErrUnapproved
 	}
 
-	return a.Authorize(ctx, op, run.Tenant, run.TriggerID)
+	// A retry by the original actor is a fresh request using today's
+	// bearer. A separately authorized operator can retry a device's work
+	// without becoming the actor or changing the run's pinned identity.
+	if op == Retry && run.Actor == caller.Subject {
+		k := execution.Key{Tenant: run.Tenant, TriggerID: run.TriggerID}
+		if err := a.AuthorizeInvocation(ctx, k, run.Actor, run.Principal); err != nil {
+			a.audit(ctx, key{Op: op, ID: run.ID.String()}, caller, run.Principal, err)
+
+			return err
+		}
+	}
+
+	return a.operator(ctx, op, run.Tenant, run.TriggerID, caller.Subject, false)
 }
 
 // AuthorizeOrigin is for authenticated Atom configuration events only. It
@@ -214,11 +230,49 @@ func (a *Authority) AuthorizeService(ctx context.Context, op Operation, tenantID
 	return a.service(ctx, t, r.Service, r.Permission)
 }
 
-// AuthorizeInvocation gates admission of a trusted event or a direct request.
-// Dispatch and side effects recheck the persisted identities independently.
+// AuthorizeInvocation requires the synchronous caller's own bearer. Every
+// possible output has the same actor permission by construction. The registry
+// pins revision and output and subsequent stages recheck the current grants.
 func (a *Authority) AuthorizeInvocation(ctx context.Context, k execution.Key, actor, principal string) error {
+	if _, ok := Caller(ctx); !ok {
+		a.audit(ctx, key{Op: Invoke, ID: k.TriggerID}, Identity{Tenant: k.Tenant, Subject: actor}, principal, execution.ErrUnapproved)
+
+		return execution.ErrUnapproved
+	}
 	_, err := a.execute(ctx, key{Op: Invoke, ID: k.TriggerID}, execution.Run{
 		Tenant: k.Tenant, TriggerID: k.TriggerID, Actor: actor, Principal: principal,
+	}, "", "")
+
+	return err
+}
+
+// AuthorizeInput is for trusted source adapters only. The trigger must be
+// reviewed and the input metadata must come from an authenticated broker or
+// a Cedar-protected, immutable command creator. Never decode the origin
+// from an event payload. Caller contexts cannot supply this evidence.
+func (a *Authority) AuthorizeInput(ctx context.Context, trigger execution.Trigger, in execution.Input) error {
+	k := key{Op: Invoke, ID: trigger.TriggerID}
+	t, r, s, err := a.lookup(ctx, trigger.Tenant, k)
+	if err != nil || !s.background || r.Source == nil || trigger.Revision < 1 ||
+		in.Tenant != trigger.Tenant || in.Source != *r.Source || trigger.Source != in.Source ||
+		in.EventID == "" || !t.actor(in.Actor) || trigger.RunAs != r.RunAs {
+		a.audit(ctx, k, Identity{Tenant: in.Tenant, Subject: in.Actor}, trigger.RunAs, execution.ErrUnapproved)
+
+		return execution.ErrUnapproved
+	}
+	if out := trigger.OnTrue; out != nil {
+		action := key{Op: Apply, ID: trigger.TriggerID, Template: out.ActionTemplate, Output: out.OutputID}
+		if _, ok := t.rules[action]; !ok {
+			a.audit(ctx, action, Identity{Tenant: in.Tenant, Subject: in.Actor}, trigger.RunAs, execution.ErrUnapproved)
+
+			return execution.ErrUnapproved
+		}
+	}
+	if _, err := a.AuthorizeService(ctx, r.sourceOperation(), in.Tenant, in.Source.Binding); err != nil {
+		return err
+	}
+	_, err = a.execute(ctx, k, execution.Run{
+		Tenant: in.Tenant, TriggerID: trigger.TriggerID, Revision: trigger.Revision, Actor: in.Actor, Principal: trigger.RunAs,
 	}, "", "")
 
 	return err

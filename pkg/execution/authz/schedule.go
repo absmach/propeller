@@ -2,6 +2,7 @@ package authz
 
 import (
 	"context"
+	"errors"
 
 	"github.com/absmach/propeller/pkg/execution"
 )
@@ -9,6 +10,15 @@ import (
 var _ execution.ScheduleAuthorizer = (*Authority)(nil)
 
 func (a *Authority) AuthorizeSchedule(ctx context.Context, req execution.ScheduleAccess) (err error) {
+	// The scheduler records a denied gap only for ErrUnapproved. A
+	// credential rejection is definitive, but keep provider failures
+	// transient and preserve ErrUnauthorized for HTTP authentication.
+	defer func() {
+		if errors.Is(err, ErrUnauthorized) {
+			err = execution.ErrUnapproved
+		}
+	}()
+
 	cfg := req.Schedule
 	switch req.Operation {
 	case execution.PollSchedules:
