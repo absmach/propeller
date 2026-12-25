@@ -189,3 +189,24 @@ func TestResumeSkipsReadyPrefix(t *testing.T) {
 	require.Equal(t, []*component{last}, d.selected(provision, nil, last.Label))
 	require.Equal(t, []*component{d.find(manager), last}, d.selected(provision, nil, ""))
 }
+
+func TestRetireInterruptedRotation(t *testing.T) {
+	t.Parallel()
+	file := filepath.Join(t.TempDir(), "test.toml")
+	d := inventory{Version: 2, TenantID: uuid.NewString(), Deployment: uuid.NewString(), ChannelID: uuid.NewString()}
+	d.add(manager, "")
+	c := d.find(manager)
+	c.Phase, c.CredentialID, c.IssueHash = rotate, uuid.NewString(), fingerprint("replacement")
+	opts := provisionOptions{}
+	require.NoError(t, opts.plan(&d, revoke, []string{manager}))
+	require.NoError(t, d.save(file))
+	saved, err := readInventory(file)
+	require.NoError(t, err)
+	got := saved.find(manager)
+	require.Equal(t, revoke, got.Phase)
+	require.Equal(t, fingerprint("replacement"), got.IssueHash)
+	require.NoError(t, opts.plan(saved, revoke, []string{manager}))
+	opts.retryIssuance = manager
+	require.Error(t, opts.plan(saved, provision, nil))
+	require.Error(t, opts.plan(saved, rotate, []string{manager}))
+}

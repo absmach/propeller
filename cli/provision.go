@@ -182,7 +182,7 @@ func (o *provisionOptions) plan(d *inventory, command string, args []string) err
 	case provision:
 		if o.retryIssuance != "" {
 			c := d.find(o.retryIssuance)
-			if c == nil || c.IssueHash == "" {
+			if c == nil || (c.Phase != pending && c.Phase != rotate) || c.IssueHash == "" {
 				return errors.New("slot has no outstanding key request")
 			}
 		}
@@ -197,18 +197,26 @@ func (o *provisionOptions) plan(d *inventory, command string, args []string) err
 		}
 		d.ensureProplets(o.total)
 	case rotate, revoke:
-		c := d.find(args[0])
-		if c == nil {
-			return errors.New("component absent from inventory")
-		}
-		if c.Phase == command || (c.Phase == revoked && command == revoke) {
-			return nil
-		}
-		if c.Phase != ready {
-			return errors.New("component revoked or change pending, resume with provision")
-		}
-		c.Phase = command
+		return d.planCredentialChange(command, args[0])
 	}
+
+	return nil
+}
+
+func (d *inventory) planCredentialChange(command, label string) error {
+	c := d.find(label)
+	if c == nil {
+		return errors.New("component absent from inventory")
+	}
+	if c.Phase == command || (c.Phase == revoked && command == revoke) {
+		return nil
+	}
+	// Withdrawing access can interrupt a rotation. Let the operator
+	// retire both journaled keys without restoring the channel grant.
+	if c.Phase != ready && (command != revoke || c.Phase != rotate) {
+		return errors.New("component revoked or change pending, resume with provision")
+	}
+	c.Phase = command
 
 	return nil
 }

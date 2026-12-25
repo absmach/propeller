@@ -9,10 +9,10 @@ umask 077
 export PROPELLER_ATOM_IDENTIFIER="${CI_ATOM_IDENTIFIER:-admin}"
 export PROPELLER_ATOM_SECRET="${CI_ATOM_SECRET:-${ATOM_ADMIN_SECRET:-$(sed -n 's/^ATOM_ADMIN_SECRET=//p' docker/.env | tail -1)}}"
 : "${PROPELLER_ATOM_SECRET:?missing CI Atom password}"
-config_dir="${PROPELLER_CONFIG_DIR:-./config.toml.d}"
-[[ $config_dir = /* ]] || config_dir="docker/$config_dir"
-[[ $config_dir = *.d ]] || { echo "Expected a .d credential directory" >&2; exit 1; }
-inventory=${config_dir%.d}
+# Keep the helper and the CI Compose overlay on one dedicated inventory,
+# including when the operator has exported a standalone config directory.
+inventory="$PWD/docker/.propeller-ci.toml"
+config_dir="$inventory.d"
 cli=("${CI_CLI:-./build/cli}" --atom-url "${CI_ATOM_URL:-http://localhost:8080}" provision -f "$inventory")
 if [[ ${1:-} = rotate-manager ]]; then
     "${cli[@]}" rotate manager

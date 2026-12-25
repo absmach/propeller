@@ -110,7 +110,7 @@ func readInventory(file string) (*inventory, error) {
 		}
 		if c.IssueHash != "" {
 			hash, err := base64.RawURLEncoding.DecodeString(c.IssueHash)
-			if err != nil || len(hash) != sha256.Size || (c.Phase != pending && c.Phase != rotate) {
+			if err != nil || len(hash) != sha256.Size || (c.Phase != pending && c.Phase != rotate && c.Phase != revoke) {
 				return nil, errors.New("invalid pending key request")
 			}
 		}
@@ -165,6 +165,7 @@ func (d *inventory) reconcileCredential(ctx context.Context, s *atomsdk.Session,
 			return err
 		}
 		c.Phase = revoked
+		c.IssueHash = ""
 
 		return nil
 	}
@@ -308,19 +309,42 @@ func (c component) candidate(keys []string) (string, error) {
 }
 
 func (d *inventory) revokeComponent(ctx context.Context, s *atomsdk.Session, c *component, keys []string, path string) error {
-	if slices.Contains(keys, c.CredentialID) {
-		if err := s.Revoke(ctx, c.EntityID, c.CredentialID); err != nil {
-			return err
-		}
-	}
 	if err := s.SetParticipant(ctx, d.TenantID, d.ChannelID, c.EntityID, false); err != nil {
 		return err
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	if slices.Contains(keys, c.CredentialID) {
+		if err := s.Revoke(ctx, c.EntityID, c.CredentialID); err != nil {
+			return err
+		}
+	}
+	if c.IssueHash != "" {
+		if err := c.revokeReplacement(ctx, s, keys); err != nil {
+			return err
+		}
+	}
 
 	return verifyActiveKeys(ctx, s, c.EntityID)
+}
+
+// An interrupted rotation may also have committed one replacement.
+// Never revoke an unrelated credential, even on a dedicated account.
+func (c component) revokeReplacement(ctx context.Context, s *atomsdk.Session, keys []string) error {
+	id, err := c.candidate(keys)
+	if err != nil || id == "" {
+		return err
+	}
+	key, err := s.RevealSharedKey(ctx, c.EntityID, id)
+	if err != nil {
+		return err
+	}
+	if fingerprint(key.Key) != c.IssueHash {
+		return errors.New("unexpected shared key during revocation, inspect the dedicated account")
+	}
+
+	return s.Revoke(ctx, c.EntityID, id)
 }
 
 func (d *inventory) writeBrokerConfig(path string, c *component, key string) error {

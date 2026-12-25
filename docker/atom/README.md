@@ -135,12 +135,20 @@ project's named `propeller-manager-v2-data` volume. Preserve this volume on
 recreation. For custom paths, mount persistent storage before running the
 Manager. Back up any earlier container-only store before replacing it.
 The CI overlay mounts a separate `propeller-manager-ci-data` volume for
-its own inventory and keeps it across Manager restarts.
+its own inventory and keeps it across Manager restarts. Both the test helper
+and the CI containers use `docker/.propeller-ci.toml` and its private files.
+CI pins Badger under `/tmp/badger`, ignoring standalone store settings
+and `PROPELLER_CONFIG_DIR`. Run the stack only in an isolated environment
+with its own Atom database, bootstrap settings and unused container names.
 
 Verification and rotation check both publish and subscribe permissions.
 If either permission has changed, inspect the channel assignment and policy
 in Atom. The CLI leaves removed grants alone. Restore access explicitly if
-intended, or retire the slot with `revoke` if it is still marked ready.
+intended, or retire the slot with `revoke`. You can revoke a rotation in
+progress without restoring access. Let outstanding requests settle first.
+The CLI removes the channel assignment and retires the recorded key plus
+any single replacement matching the journaled fingerprint. Unrelated or
+ambiguous keys require operator reconciliation before revocation completes.
 Revocation removes the credential, channel assignment and runtime file.
 Terminate existing connections and clear persistent sessions at the broker
 before relying on a cutoff. The authentication check happens on CONNECT.

@@ -320,7 +320,6 @@ fi
 # Use the host owner's UID to read only the per-service 0600 credentials.
 # Keep the inventory with the test database so interrupted runs can resume.
 export PROPELLER_UID="$(id -u)" PROPELLER_GID="$(id -g)"
-export PROPELLER_CONFIG_DIR="${PROPELLER_CONFIG_DIR:-$REPO_ROOT/docker/.propeller-ci.toml.d}"
 export PROPELLER_TENANT_NAME="${CI_TENANT_NAME:-propeller-ci}"
 export CI_ATOM_URL="$ATOM_URL"
 # The inventory changes between standalone and CI. Check the resolved
@@ -332,6 +331,17 @@ manager_volume() {
 standalone_store="$(manager_volume)"
 ci_store="$(manager_volume -f docker/compose.propeller.ci.yaml)"
 [[ "$ci_store" != "$standalone_store" ]] || fail "CI and standalone share Manager storage"
+PROPELLER_CONFIG_DIR=/unused/standalone MANAGER_STORAGE_TYPE=postgres \
+    MANAGER_POSTGRES_DB=standalone MANAGER_BADGER_PATH=/unused/store \
+    docker compose -f docker/compose.propeller.yaml -f docker/compose.propeller.ci.yaml \
+        --env-file docker/.env config --format json |
+    jq -e --arg dir "$REPO_ROOT/docker/.propeller-ci.toml.d/" '
+        (.services.manager.environment | .MANAGER_STORAGE_TYPE == "badger" and
+            .MANAGER_BADGER_PATH == "/tmp/badger" and
+            all(keys[]; startswith("MANAGER_POSTGRES_") | not)) and
+        all(["manager", "proplet", "proxy"][] as $s | .services[$s].volumes[] |
+            select(.type == "bind"); .read_only and (.source | startswith($dir)))
+    ' >/dev/null || fail "CI must use its own credentials and local Manager store"
 log "Preparing Atom V2"
 bash tools/ci/build-atom-v2.sh
 log "Starting base services"

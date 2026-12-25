@@ -265,6 +265,36 @@ def test(work, http, mqtt, secret, db):
         check(work, mqtt, accounts[name])
     print("PASS selective rotation and revocation on fresh connections")
 
+    # A removed assignment must not strand an interrupted rotation. Model
+    # lost replies both before and after the old credential was retired.
+    for number in [3, 4, 5]:
+        label = f"proplet-{number}"
+        provision("add-proplets", "--total", str(number))
+        original = credentials(label)
+        worker = original["entity_id"]
+        checkpoint = inventory.read_text()
+        slot = tomllib.loads(checkpoint)["components"][-1]
+        assert slot["label"] == label
+        replacement = secrets.token_urlsafe(32)
+        create = "mutation($id:ID!,$key:String!){createSharedKey(entityId:$id,input:{key:$key}){credentialId}}"
+        issued = post("/graphql", {"query": create, "variables": {"id": worker, "key": replacement}}, token)
+        replacement_id = issued["data"]["createSharedKey"]["credentialId"]
+        inventory.write_text(interrupted(checkpoint, "rotate", replacement))
+        member.update(member=worker, remove=True)
+        assert post("/graphql", {"query": query, "variables": {"i": member}}, token)["data"]["appMembers"]
+        if number >= 4:
+            remove_extra(slot["credential_id"])
+        if number == 5:
+            remove_extra(replacement_id)
+        provision("rotate", label, refused=True)
+        provision("revoke", label)
+        assert tomllib.loads(inventory.read_text())["components"][-1]["phase"] == "revoked"
+        assert not (directory / f"{label}.toml").exists()
+        check(work, mqtt, original, revoked=True)
+        check(work, mqtt, dict(original, api_key=replacement), revoked=True)
+    assert count("propeller_channel_participants") == 3
+    print("PASS interrupted rotation can retire without regranting access or blocking additions")
+
     record = {"tenant_id": state["tenant_id"], "model": "PropellerChannel", "id": state["channel_id"]}
     delete = "mutation($i:JSON!){appDelete(input:$i)}"
     assert post("/graphql", {"query": delete, "variables": {"i": record}}, token)["data"]["appDelete"]
