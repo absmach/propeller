@@ -13,6 +13,7 @@ import (
 var (
 	ErrGap          = errors.New("stream retention gap")
 	ErrBackpressure = execution.ErrStreamCapacity
+	ErrRulePending  = errors.New("stream waiting for Atom rule reconciliation")
 )
 
 const position = `tenant=$1 AND binding=$2 AND channel=$3 AND group_name=$4`
@@ -53,8 +54,42 @@ func (e *event) fence(ctx context.Context, tx *sql.Tx) error {
 	if v.epoch != e.epoch || !e.until.IsZero() && !e.until.After(v.now) {
 		return errChanged
 	}
+	if expiry := e.index.firstExpiry; expiry.Valid && !expiry.Time.After(v.now) {
+		if err := e.checkHolds(ctx, tx, v); err != nil {
+			return err
+		}
+	}
 	if v.refresh != e.index.refresh {
-		return e.checkRenewals(ctx, tx)
+		return e.checkRenewals(ctx, tx, v)
+	}
+
+	return nil
+}
+
+// A transient hold must not turn a reading into a permanent empty or
+// partial receipt. The failure can change while atom_until stays at
+// -infinity, so consult the current binding before moving this cursor.
+// Read its generation in the same statement snapshot. A renewal between
+// generation() and this query can clear the hold and restore a missing rule.
+func (e *event) checkHolds(ctx context.Context, tx *sql.Tx, v version) error {
+	src := e.input.Source
+	var current, waiting bool
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(epoch,0)=$4 AND COALESCE(refresh,0)=$5,
+        EXISTS(SELECT 1 `+activeRoute+`
+        AND t.atom_until <= $6::timestamptz AND EXISTS (
+            SELECT FROM execution_atom_bindings b
+            WHERE b.tenant=t.tenant AND b.trigger_id=t.trigger_id
+            AND b.failure IN ('','unavailable','changed','not_ready')
+        )) FROM (SELECT $1::text AS tenant) AS route LEFT JOIN execution_stream_epochs USING(tenant)`,
+		e.input.Tenant, src.Binding, src.Channel, v.epoch, v.refresh, v.now).Scan(&current, &waiting)
+	if err != nil {
+		return err
+	}
+	if !current {
+		return errChanged
+	}
+	if waiting {
+		return ErrRulePending
 	}
 
 	return nil
@@ -64,7 +99,7 @@ func (e *event) fence(ctx context.Context, tx *sql.Tx) error {
 // that interval may have skipped the rule or loaded an index without it.
 // Recheck the route only on refresh. An extension of a still-eligible
 // rule or a renewal on a different route does not require reauthorization.
-func (e *event) checkRenewals(ctx context.Context, tx *sql.Tx) error {
+func (e *event) checkRenewals(ctx context.Context, tx *sql.Tx, v version) error {
 	seen := make([]string, 0, len(e.index.entries))
 	for i := range e.index.entries {
 		item := &e.index.entries[i]
@@ -72,14 +107,20 @@ func (e *event) checkRenewals(ctx context.Context, tx *sql.Tx) error {
 			seen = append(seen, item.Trigger.TriggerID)
 		}
 	}
-	var added bool
+	// Use the same eligibility instant as the hold check. A subsequent
+	// refresh or invalidation must not hide a newly eligible rule.
+	var changed bool
 	src := e.input.Source
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 `+eligibleRoute+`
-        AND NOT (t.trigger_id=ANY($4::text[])))`, e.input.Tenant, src.Binding, src.Channel, seen).Scan(&added)
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(epoch,0)<>$5 OR COALESCE(refresh,0)<>$6 OR
+        EXISTS(SELECT 1 `+activeRoute+`
+        AND COALESCE((to_jsonb(t)->>'atom_until')::timestamptz > $7::timestamptz, true)
+        AND NOT (t.trigger_id=ANY($4::text[])))
+        FROM (SELECT $1::text AS tenant) AS route LEFT JOIN execution_stream_epochs USING(tenant)`,
+		e.input.Tenant, src.Binding, src.Channel, seen, v.epoch, v.refresh, v.now).Scan(&changed)
 	if err != nil {
 		return err
 	}
-	if added {
+	if changed {
 		return errChanged
 	}
 

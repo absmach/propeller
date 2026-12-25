@@ -262,7 +262,7 @@ func classify(err error) error {
 	case errors.Is(err, ErrGap), errors.Is(err, ErrPosition), errors.Is(err, ErrFanOut),
 		errors.Is(err, errChanged), errors.Is(err, ErrBackpressure), errors.Is(err, execution.ErrReceiptConflict):
 		return err
-	case errors.Is(err, authz.ErrUnavailable), errors.Is(err, execution.ErrUnapproved), errors.Is(err, authz.ErrUnauthorized):
+	case errors.Is(err, ErrAuthority), errors.Is(err, authz.ErrUnavailable), errors.Is(err, execution.ErrUnapproved), errors.Is(err, authz.ErrUnauthorized):
 		return ErrAuthority
 	default:
 		return ErrStorage
@@ -300,7 +300,7 @@ func (m *Manager) process(ctx context.Context, d amqp.Delivery) error {
 
 			continue
 		}
-		if !errors.Is(err, ErrBackpressure) {
+		if !errors.Is(err, ErrBackpressure) && !errors.Is(err, ErrRulePending) {
 			if err == nil {
 				m.observe(&e, after, duplicate)
 			}
@@ -309,6 +309,9 @@ func (m *Manager) process(ctx context.Context, d amqp.Delivery) error {
 		}
 		m.mu.Lock()
 		m.status.LastError = ErrBackpressure.Error()
+		if errors.Is(err, ErrRulePending) {
+			m.status.LastError = ErrRulePending.Error()
+		}
 		m.mu.Unlock()
 		select {
 		case <-ctx.Done():
