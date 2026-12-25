@@ -1,0 +1,174 @@
+[fixtures]
+Tenant = [{id=1, name="plant"}, {id=2, name="lab"}]
+Human = [{id=10, name="operator", tenant=1}]
+Device = [{id=11, name="sensor", tenant=1}]
+ServiceAccount = [
+  {id=1, name="worker", tenant=1},
+  {id=2, name="unassigned", tenant=1},
+  {id=3, name="other", tenant=2},
+  {id=4, name="removed", tenant=1},
+]
+Membership = [
+  {id=1, tenant=1, principal="human:10", roles=["admin"]},
+  {id=2, tenant=1, principal="service:1", roles=["propeller"]},
+  {id=3, tenant=1, principal="service:2", roles=["propeller"]},
+  {id=4, tenant=2, principal="service:3", roles=["propeller"]},
+  {id=5, tenant=1, principal="device:11", roles=["propeller"]},
+]
+PropellerChannel = [
+  {id=1, tenant=1, name="control", deployment="a", participants=[1,4]},
+  {id=2, tenant=1, name="other", deployment="b", participants=[]},
+  {id=3, tenant=2, name="control", deployment="a", participants=[3]},
+]
+
+[[case]]
+caller = "human:10"
+tenant = 1
+model = "PropellerChannel"
+id = 1
+action = "read"
+expect = true
+
+[[case]]
+caller = "human:10"
+tenant = 1
+model = "PropellerChannel"
+id = 1
+action = "update"
+expect = true
+
+[[case]]
+caller = "service:1"
+tenant = 1
+model = "PropellerChannel"
+id = 1
+action = "publish"
+expect = true
+
+[[case]]
+caller = "service:1"
+tenant = 1
+model = "PropellerChannel"
+id = 1
+action = "subscribe"
+expect = true
+
+[[case]]
+caller = "service:1"
+tenant = 1
+model = "PropellerChannel"
+id = 1
+action = "read"
+expect = false
+
+[[case]]
+caller = "service:1"
+tenant = 1
+model = "PropellerChannel"
+id = 1
+action = "update"
+expect = false
+
+[[case]]
+caller = "service:1"
+tenant = 1
+model = "PropellerChannel"
+id = 1
+action = "delete"
+expect = false
+
+[[case]]
+caller = "service:1"
+tenant = 1
+model = "PropellerChannel"
+id = 2
+action = "publish"
+expect = false
+
+[[case]]
+caller = "service:1"
+tenant = 1
+model = "PropellerChannel"
+id = 2
+action = "subscribe"
+expect = false
+
+[[case]]
+caller = "service:2"
+tenant = 1
+model = "PropellerChannel"
+id = 1
+action = "publish"
+expect = false
+
+[[case]]
+caller = "service:2"
+tenant = 1
+model = "PropellerChannel"
+id = 1
+action = "subscribe"
+expect = false
+
+[[case]]
+caller = "service:3"
+tenant = 1
+model = "PropellerChannel"
+id = 1
+action = "publish"
+expect = false
+
+[[case]]
+caller = "service:3"
+tenant = 1
+model = "PropellerChannel"
+id = 1
+action = "subscribe"
+expect = false
+
+[[case]]
+caller = "service:4"
+tenant = 1
+model = "PropellerChannel"
+id = 1
+action = "publish"
+expect = false
+
+[[case]]
+caller = "service:4"
+tenant = 1
+model = "PropellerChannel"
+id = 1
+action = "subscribe"
+expect = false
+
+[[case]]
+caller = "device:11"
+tenant = 1
+model = "PropellerChannel"
+id = 1
+action = "publish"
+expect = false
+
+[[case]]
+caller = "device:11"
+tenant = 1
+model = "PropellerChannel"
+id = 1
+action = "subscribe"
+expect = false
+
+[[case]]
+caller = "human:10"
+tenant = 1
+model = "PropellerChannel"
+id = 1
+action = "publish"
+expect = false
+
+[[case]]
+caller = "human:10"
+tenant = 1
+model = "PropellerChannel"
+id = 1
+action = "subscribe"
+expect = false

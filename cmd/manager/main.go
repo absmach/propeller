@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -15,7 +17,9 @@ import (
 	"github.com/absmach/propeller"
 	"github.com/absmach/propeller/manager"
 	"github.com/absmach/propeller/manager/api"
+	"github.com/absmach/propeller/manager/engine"
 	"github.com/absmach/propeller/manager/middleware"
+	"github.com/absmach/propeller/pkg/execution/authz"
 	"github.com/absmach/propeller/pkg/mqtt"
 	"github.com/absmach/propeller/pkg/plugin"
 	"github.com/absmach/propeller/pkg/scheduler"
@@ -39,6 +43,9 @@ const (
 )
 
 type config struct {
+	ExecutionFile     string `env:"MANAGER_EXECUTION_FILE"`
+	ExecutionAuthFile string `env:"MANAGER_EXECUTION_AUTH_FILE"`
+
 	LogLevel        string        `env:"MANAGER_LOG_LEVEL"              envDefault:"info"`
 	MQTTAddress     string        `env:"MANAGER_MQTT_ADDRESS"           envDefault:"tcp://localhost:1883"`
 	MQTTQoS         uint8         `env:"MANAGER_MQTT_QOS"               envDefault:"2"`
@@ -98,6 +105,14 @@ func main() {
 	defer stop()
 	g, ctx := errgroup.WithContext(ctx)
 
+	runtimeCfg, err := loadSettings(ctx, cfg)
+	if err != nil {
+		logger.Error("failed to configure Manager", slog.Any("error", err))
+		exitCode = 1
+
+		return
+	}
+
 	tp, shutdown, err := initTracerProvider(ctx, cfg, logger)
 	if err != nil {
 		exitCode = 1
@@ -111,17 +126,7 @@ func main() {
 	}()
 	tracer := tp.Tracer(svcName)
 
-	var mqttTLS *mqtt.TLSConfig
-	if cfg.MQTTTLSCAPath != "" || cfg.MQTTTLSCertPath != "" || cfg.MQTTTLSKeyPath != "" || cfg.MQTTTLSInsecure {
-		mqttTLS = &mqtt.TLSConfig{
-			CAPath:             cfg.MQTTTLSCAPath,
-			CertPath:           cfg.MQTTTLSCertPath,
-			KeyPath:            cfg.MQTTTLSKeyPath,
-			InsecureSkipVerify: cfg.MQTTTLSInsecure,
-		}
-	}
-
-	mqttPubSub, err := mqtt.NewPubSub(cfg.MQTTAddress, cfg.MQTTQoS, cfg.EntityID, cfg.EntityID, cfg.APIKey, cfg.TenantID, cfg.ChannelID, cfg.MQTTTimeout, logger, mqttTLS)
+	mqttPubSub, err := managerPubSub(cfg, logger)
 	if err != nil {
 		logger.Error("failed to initialize mqtt pubsub", slog.String("error", err.Error()))
 		exitCode = 1
@@ -129,15 +134,7 @@ func main() {
 		return
 	}
 
-	storageCfg := storage.Config{}
-	if err := env.Parse(&storageCfg); err != nil {
-		logger.Error("failed to load storage configuration", slog.String("error", err.Error()))
-		exitCode = 1
-
-		return
-	}
-
-	repos, err := storage.NewRepositories(storageCfg)
+	repos, err := storage.NewRepositoriesContext(ctx, runtimeCfg.storage)
 	if err != nil {
 		logger.Error("failed to initialize storage", slog.String("error", err.Error()))
 		exitCode = 1
@@ -150,6 +147,22 @@ func main() {
 				logger.Error("database close error", slog.Any("error", err))
 			}
 		}()
+	}
+
+	if repos.Execution != nil {
+		context.AfterFunc(ctx, repos.Execution.StopClaims)
+		defer repos.Execution.StopClaims()
+	}
+
+	var runtime *engine.Engine
+	if cfg.ExecutionFile != "" {
+		runtime, err = engine.Load(ctx, cfg.ExecutionFile, repos.ExecutionDB, repos.Execution, runtimeCfg.authority, logger)
+		if err != nil {
+			logger.Error("failed to configure Manager execution services")
+			exitCode = 1
+
+			return
+		}
 	}
 
 	pluginRegistry, err := plugin.LoadDirectory(ctx, cfg.PluginDir, logger)
@@ -194,19 +207,21 @@ func main() {
 		logger.Warn("failed to recover interrupted tasks from previous run", slog.Any("error", err))
 	}
 
-	g.Go(func() error {
-		return cronScheduler.Start(ctx)
-	})
-
-	httpServerConfig := pkgserver.Config{Port: defHTTPPort}
-	if err := env.ParseWithOptions(&httpServerConfig, env.Options{Prefix: envPrefixHTTP}); err != nil {
-		logger.Error(fmt.Sprintf("failed to load %s HTTP server configuration : %s", svcName, err.Error()))
+	handler, err := managerHandler(svc, logger, cfg, runtimeCfg, runtime)
+	if err != nil {
+		logger.Error("failed to configure private execution routes")
 		exitCode = 1
 
 		return
 	}
+	if runtime != nil {
+		g.Go(func() error { return runtime.Start(ctx) })
+	}
+	g.Go(func() error {
+		return cronScheduler.Start(ctx)
+	})
 
-	hs := pkgserver.NewServer(ctx, stop, svcName, httpServerConfig, api.MakeHandler(svc, logger, cfg.EntityID), logger)
+	hs := pkgserver.NewServer(ctx, stop, svcName, runtimeCfg.server, handler, logger)
 
 	g.Go(func() error {
 		return hs.Start()
@@ -216,7 +231,7 @@ func main() {
 		return pkgserver.StopSignalHandler(ctx, stop, logger, svcName, hs)
 	})
 
-	if err := g.Wait(); err != nil {
+	if err := g.Wait(); err != nil && !errors.Is(err, context.Canceled) {
 		logger.Error(fmt.Sprintf("%s service exited with error: %s", svcName, err))
 		exitCode = 1
 	}
@@ -281,4 +296,76 @@ func initTracerProvider(ctx context.Context, cfg config, logger *slog.Logger) (t
 			}
 		}, nil
 	}
+}
+
+type settings struct {
+	storage   storage.Config
+	server    pkgserver.Config
+	authority *authz.Authority
+}
+
+func loadSettings(ctx context.Context, cfg config) (settings, error) {
+	s := settings{server: pkgserver.Config{Port: defHTTPPort}}
+	if err := env.Parse(&s.storage); err != nil {
+		return settings{}, fmt.Errorf("storage configuration: %w", err)
+	}
+	if err := env.ParseWithOptions(&s.server, env.Options{Prefix: envPrefixHTTP}); err != nil {
+		return settings{}, fmt.Errorf("HTTP configuration: %w", err)
+	}
+	if cfg.ExecutionFile != "" && !s.storage.DurableExecution {
+		return settings{}, errors.New("MANAGER_EXECUTION_FILE requires durable execution")
+	}
+	if s.storage.DurableExecution {
+		// Authorization decisions are recorded even at a higher operational log level.
+		audit := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+		authority, err := executionAuthority(ctx, &s.server, cfg.ExecutionAuthFile, audit)
+		if err != nil {
+			return settings{}, fmt.Errorf("durable execution requires private HTTP and a valid MANAGER_EXECUTION_AUTH_FILE: %w", err)
+		}
+		s.authority = authority
+	}
+
+	return s, nil
+}
+
+// Validate before connecting to the broker, opening storage or starting work.
+// Loopback may use local HTTP. A private network listener requires TLS.
+func executionAuthority(ctx context.Context, server *pkgserver.Config, file string, logger *slog.Logger) (*authz.Authority, error) {
+	if server.Host == "localhost" {
+		server.Host = "127.0.0.1"
+	}
+	ip, err := netip.ParseAddr(server.Hostname())
+	local := ip.IsLoopback()
+	if !local && (err != nil || !ip.IsPrivate() || server.CertFile == "" || server.KeyFile == "") {
+		return nil, errors.New("bind Manager administration to loopback or a private IP with TLS")
+	}
+
+	return authz.Load(ctx, file, logger)
+}
+
+// The private operator API is installed only with a validated deployment.
+func managerHandler(svc manager.Service, logger *slog.Logger, cfg config, settings settings, runtime *engine.Engine) (http.Handler, error) {
+	if !settings.storage.DurableExecution {
+		return api.MakeHandler(svc, logger, cfg.EntityID), nil
+	}
+	legacy := api.MakePrivateHandler(svc, logger, cfg.EntityID, cfg.TenantID, settings.authority)
+	if runtime == nil {
+		return legacy, nil
+	}
+
+	return api.WithExecution(legacy, runtime.Operations())
+}
+
+func managerPubSub(cfg config, logger *slog.Logger) (mqtt.PubSub, error) {
+	var mqttTLS *mqtt.TLSConfig
+	if cfg.MQTTTLSCAPath != "" || cfg.MQTTTLSCertPath != "" || cfg.MQTTTLSKeyPath != "" || cfg.MQTTTLSInsecure {
+		mqttTLS = &mqtt.TLSConfig{
+			CAPath:             cfg.MQTTTLSCAPath,
+			CertPath:           cfg.MQTTTLSCertPath,
+			KeyPath:            cfg.MQTTTLSKeyPath,
+			InsecureSkipVerify: cfg.MQTTTLSInsecure,
+		}
+	}
+
+	return mqtt.NewPubSub(cfg.MQTTAddress, cfg.MQTTQoS, cfg.EntityID, cfg.EntityID, cfg.APIKey, cfg.TenantID, cfg.ChannelID, cfg.MQTTTimeout, logger, mqttTLS)
 }

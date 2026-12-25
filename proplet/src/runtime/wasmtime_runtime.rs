@@ -1,3 +1,4 @@
+use super::triggered::{ExecutionError, TriggeredRuntime};
 use super::{Runtime, RuntimeContext, StartConfig};
 use crate::cache::LruCache;
 use crate::hal::PropletHal;
@@ -16,7 +17,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -684,6 +685,7 @@ impl CompiledWasm {
 
 pub struct WasmtimeRuntime {
     engine: Engine,
+    triggered: OnceLock<Result<TriggeredRuntime, ExecutionError>>,
     /// Compiled code keyed by the SHA-256 of the Wasm binary.
     module_cache: Mutex<LruCache<CompiledWasm>>,
     /// Compilations in progress, so that parallel starts of the same binary
@@ -736,6 +738,7 @@ impl WasmtimeRuntime {
 
         Ok(Self {
             engine,
+            triggered: OnceLock::new(),
             module_cache: Mutex::new(LruCache::new("compiled module", 0, Duration::ZERO)),
             compiling: Mutex::new(HashMap::new()),
             tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -863,6 +866,13 @@ impl WasmtimeRuntime {
 
 #[async_trait]
 impl Runtime for WasmtimeRuntime {
+    fn triggered(&self) -> Result<&TriggeredRuntime, ExecutionError> {
+        self.triggered
+            .get_or_init(TriggeredRuntime::new)
+            .as_ref()
+            .map_err(|err| *err)
+    }
+
     async fn start_app(&self, _ctx: RuntimeContext, config: StartConfig) -> Result<Vec<u8>> {
         let is_component = is_wasm_component(&config.wasm_binary);
         let is_proxy = is_component && is_proxy_component(&config.wasm_binary);

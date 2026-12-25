@@ -1,3 +1,5 @@
+mod execution;
+
 use crate::cache::LruCache;
 use crate::config::PropletConfig;
 use crate::metrics::MetricsCollector;
@@ -305,7 +307,20 @@ impl PropletService {
         });
     }
 
-    pub async fn run(self: Arc<Self>, mut mqtt_rx: mpsc::Receiver<MqttMessage>) -> Result<()> {
+    pub async fn run(self: Arc<Self>, mqtt_rx: mpsc::Receiver<MqttMessage>) -> Result<()> {
+        let Some(server) =
+            execution::Server::configured(&self.config.entity_id, self.runtime.clone())
+                .map_err(|_| anyhow::anyhow!("invalid execution control configuration"))?
+        else {
+            return self.run_ordinary(mqtt_rx).await;
+        };
+        tokio::select! {
+            result = server.serve() => result,
+            result = self.run_ordinary(mqtt_rx) => result,
+        }
+    }
+
+    async fn run_ordinary(self: Arc<Self>, mut mqtt_rx: mpsc::Receiver<MqttMessage>) -> Result<()> {
         info!("Starting PropletService");
 
         // Subscribe before announcing so the proplet can receive work once visible.

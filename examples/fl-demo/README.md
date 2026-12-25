@@ -36,9 +36,9 @@ For automated testing, use the [Complete Test Script](#complete-test-script) at 
 - **Instance IDs**: `"proplet-1"`, `"proplet-2"`, `"proplet-3"` - These are just labels for identification
 - **ENTITY_IDs**: `"3fe95a65-74f1-4ede-bf20-ef565f04cecb"` - These are the actual Propeller client credentials that proplets use to register with the manager
 
-Proplets register themselves using their ENTITY_ID (from `PROPLET_ENTITY_ID`, `PROPLET_2_ENTITY_ID`, `PROPLET_3_ENTITY_ID` in your `docker/.env` file). The manager tracks proplets by these ENTITY_IDs.
+Proplets register themselves using their ENTITY_ID (from `PROPLET_ENTITY_ID`, `PROPLET_2_ENTITY_ID`, `PROPLET_3_ENTITY_ID` in your `docker/fl.toml.d/participants.env` file). The manager tracks proplets by these ENTITY_IDs.
 
-For example, your `docker/.env` file should contain:
+The generated `docker/fl.toml.d/participants.env` contains IDs like these.
 
 ```bash
 PROPLET_ENTITY_ID=3fe95a65-74f1-4ede-bf20-ef565f04cecb      # For proplet-1
@@ -166,135 +166,43 @@ PROXY_REGISTRY_PASSWORD=ghp_xxxxx  # Replace with your GitHub PAT token with rea
 
 **Repeat when**: Services stopped, system restarted, or code changed.
 
-### Build Images
-
-**IMPORTANT**: Manager and proplet must be built from source as the pre-built images don't include FL endpoints.
-
-From the repository root:
-
-```bash
-docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-file docker/.env build manager proplet proplet-2 proplet-3 coordinator-http
-```
-
-This builds:
-
-- `propeller-manager:local` - Manager with FL endpoints
-- `propeller-proplet:local` - Proplet with FL endpoints (used by all proplet instances)
-- `propeller-coordinator-http` - Coordinator with MQTT authentication support
-
-> **Note**: Building these images may take several minutes, especially the Rust-based proplet. Subsequent builds will be faster due to Docker layer caching.
-
-### Start Services
-
-```bash
-# Start all services
-docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-file docker/.env up -d
-
-# Wait a few seconds for services to start, then verify
-docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-file docker/.env ps
-```
-
-> **Alternative**: You can combine building and starting in one command:
->
-> ```bash
-> docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-file docker/.env up -d --build
-> ```
-
-This starts:
-
-- Full Propeller production stack (Auth, Domains, Clients, Channels, RabbitMQ, NATS, MQTT Adapter, Nginx)
-- FL-specific services (Model Registry, Aggregator, Local Data Store, Coordinator)
-- Propeller services (Manager, Proplets, Proxy)
+On first use, start a fresh base stack using the [Atom V2 guide](../../docker/atom/README.md).
+Stop after the readiness check and export the two operator variables.
+Use the FL inventory below for this example. On restart, retain the same
+database, bootstrap secrets, encryption key, inventory and credential files.
+Start the existing base with `make start-base` and check readiness again.
 
 ## Step 4: Provision Propeller Resources [ONE-TIME]
 
-**One-time setup**: This creates persistent data in Propeller databases. Only needs to be repeated if you remove Docker volumes (e.g., `docker compose down -v`).
-
-**IMPORTANT**: Before the manager and proplets can connect to MQTT, you must provision the necessary Propeller resources (tenant, channel, and clients).
-
-> **When to provision**:
->
-> - First time setup
-> - After `docker compose down -v` (removes volumes)
-> - If you want fresh credentials
->
-> **When to skip**:
->
-> - Services already provisioned and running
-> - Just restarting services
-> - Running additional FL rounds
-
-### Run Provisioning Script
-
-> **Note**: Python dependencies are listed in `requirements.txt`. Install them with:
->
-> ```bash
-> pip install -r examples/fl-demo/requirements.txt
-> ```
-
-From the repository root:
+From the repository root, use Python 3.11+ or install the requirements for Python 3.10.
 
 ```bash
-(cd examples/fl-demo && python3 provision-smq.py)
+python3 examples/fl-demo/provision-smq.py
+unset PROPELLER_ATOM_SECRET PROPELLER_ATOM_IDENTIFIER
 ```
 
-The script will:
-
-- Create a tenant named "fl-demo"
-- Create clients: manager, proplet-1, proplet-2, proplet-3, fl-coordinator, proxy
-- Create a channel named "fl"
-- Display the client IDs and keys
-- Automatically update `docker/.env` with the new client credentials, tenant ID, and channel ID (backup created as `docker/.env.bak`)
-
-**Note**: If the tenant already exists (route conflict), the script will use the existing tenant.
-
-The script updates the following environment variables in `docker/.env`:
-
-- `MANAGER_ENTITY_ID` and `MANAGER_API_KEY`
-- `PROPLET_ENTITY_ID` and `PROPLET_API_KEY` (for proplet-1)
-- `PROPLET_2_ENTITY_ID` and `PROPLET_2_API_KEY` (for proplet-2)
-- `PROPLET_3_ENTITY_ID` and `PROPLET_3_API_KEY` (for proplet-3)
-- `COORDINATOR_ENTITY_ID` and `COORDINATOR_API_KEY`
-- `PROXY_ENTITY_ID` and `PROXY_API_KEY`
-- `MANAGER_TENANT_ID`, `PROPLET_TENANT_ID`, and `PROXY_TENANT_ID`
-- `MANAGER_CHANNEL_ID`, `PROPLET_CHANNEL_ID`, and `PROXY_CHANNEL_ID`
-
-**Important**: You must also manually set `PROXY_REGISTRY_URL` in `docker/.env`:
-
-- For GHCR: `PROXY_REGISTRY_URL=ghcr.io`
-- For local registry: `PROXY_REGISTRY_URL=http://local-registry:5000`
-
-If the script cannot update the file automatically, you can manually add or update these variables in `docker/.env`.
+The script calls the V2 CLI. It writes the inventory to `docker/fl.toml` and
+private broker files to `docker/fl.toml.d` for the Manager, Proxy, three
+workers and coordinator. The data store receives only participant UUIDs.
+The operator can rerun the same command with the same inventory.
 
 ## Step 5: Recreate Services After Provisioning
 
-**IMPORTANT**: After provisioning (or if you change credentials), you must **recreate** (not just restart) the manager, coordinator, and proplets to pick up the new credentials. The provisioning script updates `docker/.env` with the new client IDs, keys, domain ID, and channel ID. Using `restart` won't pick up new environment variables - you need to recreate the containers.
-
-**Repeat when**: After provisioning or credential changes.
-
-From the repository root:
+Build the demo from source on first start.
 
 ```bash
-# Recreate services to pick up new credentials from .env file
-docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-file docker/.env up -d --force-recreate manager coordinator-http proplet proplet-2 proplet-3 proxy
-
-# Verify services are running
-docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-file docker/.env ps manager coordinator-http proplet proplet-2 proplet-3 proxy
-
-# Check manager health (wait a few seconds after recreation)
-curl http://localhost:7070/health
-
-# Check coordinator health
-curl http://localhost:8086/health
+docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-file docker/.env up -d --build
 ```
 
-> **Note**: If services don't start properly, or if containers exited, you need to recreate them:
->
-> ```bash
-> docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-file docker/.env up -d --force-recreate manager coordinator-http proplet proplet-2 proplet-3 proxy
-> ```
->
-> **Important**: After recreating, wait a few seconds for services to start, then verify they're running.
+The demo Manager stores tasks in the project’s named Badger volume.
+The coordinator keeps rounds in memory. Finish active rounds and save their
+results before rotating a coordinator key or recreating the coordinator.
+For a key rotation, recreate only the affected service so its bind mount
+picks up the replacement file. For example, after rotating `proplet-2`:
+
+```bash
+docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-file docker/.env up -d --no-deps --force-recreate proplet-2
+```
 
 ### Verify Services Are Running
 
@@ -317,10 +225,10 @@ docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-fil
 >
 > Common issues:
 >
-> - Manager not connecting to MQTT: Verify credentials match provisioning output
+> - Manager not connecting to MQTT: Verify the private file mounts
 > - Port 7070 not accessible: Ensure manager container is running and port is exposed
 > - Coordinator connection refused: Ensure coordinator-http service is running
-> - Proplet using old channel ID: Recreate proplet containers to pick up new channel ID from docker/.env
+> - Proplet using old channel ID: Recreate proplet containers to pick up new control channel from the private files
 
 ## Step 6: Initialize Model Registry
 
@@ -365,11 +273,11 @@ curl http://localhost:8084/models/0
 > ```
 
 ```bash
-# IMPORTANT: Export ENTITY_IDs from docker/.env (Propeller client IDs, NOT instance IDs)
+# IMPORTANT: Export ENTITY_IDs from docker/fl.toml.d/participants.env (Propeller client IDs, NOT instance IDs)
 # The participants array must use UUIDs, not "proplet-1", "proplet-2", "proplet-3"
-export PROPLET_ENTITY_ID=$(grep '^PROPLET_ENTITY_ID=' docker/.env | grep -v '=""' | tail -1 | cut -d '=' -f2 | tr -d '"')
-export PROPLET_2_ENTITY_ID=$(grep '^PROPLET_2_ENTITY_ID=' docker/.env | cut -d '=' -f2 | tr -d '"')
-export PROPLET_3_ENTITY_ID=$(grep '^PROPLET_3_ENTITY_ID=' docker/.env | cut -d '=' -f2 | tr -d '"')
+export PROPLET_ENTITY_ID=$(grep '^PROPLET_ENTITY_ID=' docker/fl.toml.d/participants.env | grep -v '=""' | tail -1 | cut -d '=' -f2 | tr -d '"')
+export PROPLET_2_ENTITY_ID=$(grep '^PROPLET_2_ENTITY_ID=' docker/fl.toml.d/participants.env | cut -d '=' -f2 | tr -d '"')
+export PROPLET_3_ENTITY_ID=$(grep '^PROPLET_3_ENTITY_ID=' docker/fl.toml.d/participants.env | cut -d '=' -f2 | tr -d '"')
 
 # Verify they're set correctly (should show UUIDs, not "proplet-1", etc.)
 echo "PROPLET_ENTITY_ID=$PROPLET_ENTITY_ID"
@@ -395,33 +303,9 @@ curl -X POST http://localhost:7070/fl/experiments \
 # {"experiment_id":"exp-r-...","round_id":"r-...","status":"configured"}
 ```
 
-### Option B: Using MQTT (via nginx)
-
-Publish a round start message to the MQTT topic. **MQTT connections require authentication** using client credentials:
-
-```bash
-# Get client credentials from docker/.env or provisioning output
-# Use the manager client ID and key, or fl-coordinator client credentials
-mosquitto_pub -h localhost -p 1883 \
-  -u "<ENTITY_ID>" \
-  -P "<API_KEY>" \
-  -t "fl/rounds/start" \
-  -m '{
-    "round_id": "r-0001",
-    "model_uri": "fl/models/global_model_v0",
-    "task_wasm_image": "ghcr.io/YOUR_GITHUB_USERNAME/fl-client-wasm:latest",
-    "participants": ["<PROPLET_ENTITY_ID>", "<PROPLET_2_ENTITY_ID>", "<PROPLET_3_ENTITY_ID>"],
-    "hyperparams": {"epochs": 1, "lr": 0.01, "batch_size": 16},
-    "k_of_n": 3,
-    "timeout_s": 30
-  }'
-```
-
-> **Note**:
->
-> - MQTT connections go through nginx. The port is configured via `SMQ_NGINX_MQTT_PORT` in your `docker/.env` file (default: 1883).
-> - Use `-u` for client ID (username) and `-P` for client key (password).
-> - Get the current client ID and key from `docker/.env` (MANAGER_ENTITY_ID and MANAGER_API_KEY) or from the provisioning script output.
+The control broker requires the scoped topic
+`m/<tenant UUID>/c/<channel UUID>/fl/rounds/start`. Use the Manager HTTP
+API above to avoid exporting any service's broker password.
 
 ## Step 8: Verify Round Execution
 
@@ -513,7 +397,7 @@ docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-fil
 Before running an FL round, ensure that:
 
 1. Local Data Store service is running
-2. Participant UUIDs are set in `docker/.env` (PROPLET_ENTITY_ID, PROPLET_2_ENTITY_ID, PROPLET_3_ENTITY_ID)
+2. Participant UUIDs are set in `docker/fl.toml.d/participants.env` (PROPLET_ENTITY_ID, PROPLET_2_ENTITY_ID, PROPLET_3_ENTITY_ID)
 3. Datasets have been auto-seeded on Local Data Store startup
 
 ### Verify Datasets Are Available
@@ -521,10 +405,10 @@ Before running an FL round, ensure that:
 Check that datasets exist for each participant UUID:
 
 ```bash
-# Extract participant UUIDs from docker/.env
-export PROPLET_ENTITY_ID=$(grep '^PROPLET_ENTITY_ID=' docker/.env | grep -v '=""' | tail -1 | cut -d '=' -f2 | tr -d '"')
-export PROPLET_2_ENTITY_ID=$(grep '^PROPLET_2_ENTITY_ID=' docker/.env | cut -d '=' -f2 | tr -d '"')
-export PROPLET_3_ENTITY_ID=$(grep '^PROPLET_3_ENTITY_ID=' docker/.env | cut -d '=' -f2 | tr -d '"')
+# Extract participant UUIDs from docker/fl.toml.d/participants.env
+export PROPLET_ENTITY_ID=$(grep '^PROPLET_ENTITY_ID=' docker/fl.toml.d/participants.env | grep -v '=""' | tail -1 | cut -d '=' -f2 | tr -d '"')
+export PROPLET_2_ENTITY_ID=$(grep '^PROPLET_2_ENTITY_ID=' docker/fl.toml.d/participants.env | cut -d '=' -f2 | tr -d '"')
+export PROPLET_3_ENTITY_ID=$(grep '^PROPLET_3_ENTITY_ID=' docker/fl.toml.d/participants.env | cut -d '=' -f2 | tr -d '"')
 
 # Verify each dataset is accessible
 echo "Checking dataset for proplet-1 (UUID: $PROPLET_ENTITY_ID)..."
@@ -586,7 +470,7 @@ docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-fil
 
 If datasets are missing:
 
-1. **Check environment variables**: Ensure `PROPLET_ENTITY_ID`, `PROPLET_2_ENTITY_ID`, `PROPLET_3_ENTITY_ID` are set in `docker/.env` and passed to `local-data-store` service.
+1. **Check environment variables**: Ensure `PROPLET_ENTITY_ID`, `PROPLET_2_ENTITY_ID`, `PROPLET_3_ENTITY_ID` are set in `docker/fl.toml.d/participants.env` and passed to `local-data-store` service.
 
 2. **Restart Local Data Store**: Datasets are auto-seeded on startup:
 
@@ -604,7 +488,7 @@ If datasets are missing:
 4. **Check dataset format**: Verify the dataset JSON structure:
 
    ```bash
-   docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-file docker/.env exec local-data-store cat /data/datasets/$PROPLET_ENTITY_ID.json | jq '.schema, .proplet_id, .size'
+   docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-file docker/.env --env-file docker/fl.toml.d/participants.env exec local-data-store cat /data/datasets/$PROPLET_ENTITY_ID.json | jq '.schema, .proplet_id, .size'
    ```
 
 ### Dataset Format
@@ -738,15 +622,18 @@ The script:
 
 **When starting completely fresh** (volumes removed):
 
-- You'll need to repeat all steps, including provisioning (Step 4)
+- Archive `docker/fl.toml` and `docker/fl.toml.d/` together in a private location
+  outside the build context. The provisioning script resumes any existing
+  inventory, which belongs to the old database.
+- Repeat the fresh setup and provision a new inventory in Step 4.
 
 ## Troubleshooting
 
 ### Manager Not Connecting to MQTT
 
 1. **Verify provisioning completed**: Check that the provisioning script ran successfully
-2. **Check credentials**: Ensure client IDs and keys in `docker/.env` match the provisioning output
-3. **Verify channel ID**: Ensure `MANAGER_CHANNEL_ID` and `PROPLET_CHANNEL_ID` in `docker/.env` match the new channel ID from provisioning
+2. Check the private mounts for each service under `docker/fl.toml.d/`.
+3. Verify the channel ID against the inventory in `docker/fl.toml`.
 4. **Recreate services**: Recreate manager and proplets after provisioning to pick up new credentials:
 
    ```bash
@@ -788,7 +675,7 @@ If you see `"connection refused"` when manager tries to connect to coordinator:
    docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-file docker/.env logs coordinator-http --tail 50
    ```
 
-4. **Verify coordinator MQTT credentials**: Ensure `COORDINATOR_ENTITY_ID` and `COORDINATOR_API_KEY` are set in `docker/.env` (updated by provisioning script)
+4. Verify that the coordinator can read its own `coordinator.toml` mount.
 5. **Restart coordinator if needed**:
 
    ```bash
@@ -805,7 +692,7 @@ If you see `"connection refused"` when manager tries to connect to coordinator:
 
 If proplet logs show the old channel ID in MQTT topics instead of the new one:
 
-1. **Verify docker/.env has new channel ID**: Check that `PROPLET_CHANNEL_ID` in `docker/.env` matches provisioning output
+1. Verify the channel ID against `docker/fl.toml`.
 2. **Recreate all proplet instances** to pick up new channel ID:
 
    ```bash
@@ -869,10 +756,10 @@ If you see this error in manager logs:
 
 **Solution**:
 
-1. **Verify your `docker/.env` file has ENTITY_IDs**:
+1. **Verify your `docker/fl.toml.d/participants.env` file has ENTITY_IDs**:
 
    ```bash
-   grep -E '^(PROPLET_ENTITY_ID|PROPLET_2_ENTITY_ID|PROPLET_3_ENTITY_ID)=' docker/.env
+   grep -E '^(PROPLET_ENTITY_ID|PROPLET_2_ENTITY_ID|PROPLET_3_ENTITY_ID)=' docker/fl.toml.d/participants.env
    ```
 
    Should show UUIDs like:
@@ -886,9 +773,9 @@ If you see this error in manager logs:
 2. **Export ENTITY_IDs before calling ConfigureExperiment**:
 
    ```bash
-   export PROPLET_ENTITY_ID=$(grep '^PROPLET_ENTITY_ID=' docker/.env | grep -v '=""' | tail -1 | cut -d '=' -f2 | tr -d '"')
-   export PROPLET_2_ENTITY_ID=$(grep '^PROPLET_2_ENTITY_ID=' docker/.env | cut -d '=' -f2 | tr -d '"')
-   export PROPLET_3_ENTITY_ID=$(grep '^PROPLET_3_ENTITY_ID=' docker/.env | cut -d '=' -f2 | tr -d '"')
+   export PROPLET_ENTITY_ID=$(grep '^PROPLET_ENTITY_ID=' docker/fl.toml.d/participants.env | grep -v '=""' | tail -1 | cut -d '=' -f2 | tr -d '"')
+   export PROPLET_2_ENTITY_ID=$(grep '^PROPLET_2_ENTITY_ID=' docker/fl.toml.d/participants.env | cut -d '=' -f2 | tr -d '"')
+   export PROPLET_3_ENTITY_ID=$(grep '^PROPLET_3_ENTITY_ID=' docker/fl.toml.d/participants.env | cut -d '=' -f2 | tr -d '"')
    ```
 
 3. **Verify success**: Check manager logs for:
@@ -1008,7 +895,7 @@ And proplet logs show `"Requesting binary from registry: ghcr.io/..."` but no ex
 4. **Verify proxy has correct tenant/channel IDs**:
 
    ```bash
-   grep -E '^(PROXY_TENANT_ID|PROXY_CHANNEL_ID|PROXY_ENTITY_ID|PROXY_API_KEY)=' docker/.env
+   grep -E '^ *(tenant_id|channel_id|entity_id) =' docker/fl.toml.d/proxy.toml
    ```
 
    These should match your manager/proplet tenant and channel IDs.
@@ -1034,70 +921,9 @@ And proplet logs show `"Requesting binary from registry: ghcr.io/..."` but no ex
 
 ### Proxy Service Configuration Error
 
-If you see `"failed to load TOML configuration: stat config.toml: no such file or directory"` in proxy logs, the proxy service is missing required environment variables.
-
-**Root Cause**: The proxy service requires environment variables to be set. If they're not set, it tries to load from `config.toml` (which doesn't exist), causing it to crash loop.
-
-**Solution**:
-
-1. **Add proxy configuration to `docker/.env`**:
-
-   ```bash
-   # Proxy Service Configuration (for WASM binary fetching)
-   # Use the same tenant and channel as manager/proplet
-   # IMPORTANT: Replace these placeholders with actual values from your provisioning output
-   PROXY_TENANT_ID=<YOUR_TENANT_ID>  # Replace with your actual tenant ID (UUID format)
-   PROXY_CHANNEL_ID=<YOUR_CHANNEL_ID>  # Replace with your actual channel ID (UUID format)
-
-   # Provision a client for proxy (or reuse manager client for testing)
-   # Option 1: Use manager client credentials (for quick testing)
-   # IMPORTANT: Replace these placeholders with actual values from your provisioning output
-   PROXY_ENTITY_ID=<YOUR_PROXY_ENTITY_ID>  # Replace with your actual proxy client ID (UUID format)
-   PROXY_API_KEY=<YOUR_PROXY_API_KEY>  # Replace with your actual proxy client key (UUID format)
-
-   # Option 2: Provision a separate client for proxy (recommended for production)
-   # Run: python3 examples/fl-demo/provision-smq.py
-   # Then use the new client ID and key here
-
-   # GHCR Configuration (for fetching WASM binaries)
-   PROXY_REGISTRY_URL=ghcr.io
-   PROXY_AUTHENTICATE=true
-   PROXY_REGISTRY_USERNAME=YOUR_GITHUB_USERNAME  # Replace with your GitHub username (lowercase)
-   PROXY_REGISTRY_PASSWORD=ghp_xxxxx  # Replace with your GitHub PAT token
-
-   # Optional: Proxy settings
-   PROXY_LOG_LEVEL=info
-   PROXY_MQTT_ADDRESS=tcp://mqtt-adapter:1883
-   PROXY_CHUNK_SIZE=512000
-   ```
-
-   > **Note**: Replace all placeholders (`<YOUR_TENANT_ID>`, `<YOUR_CHANNEL_ID>`, `<YOUR_PROXY_ENTITY_ID>`, `<YOUR_PROXY_API_KEY>`, `YOUR_GITHUB_USERNAME`, `ghp_xxxxx`) with your actual values. These values are typically generated by the provisioning script (Step 4) or can be obtained from your `docker/.env` file after provisioning.
-
-2. **Restart proxy service**:
-
-   ```bash
-   docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-file docker/.env restart proxy
-   ```
-
-3. **Verify proxy is running**:
-
-   ```bash
-   docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-file docker/.env ps proxy
-   docker compose -f docker/compose.yaml -f examples/fl-demo/compose.yaml --env-file docker/.env logs proxy --tail 20
-   ```
-
-   Should show successful connection, not TOML errors.
-
-4. **Test proxy can fetch from GHCR**:
-
-   After proplets request a binary, check proxy logs for:
-
-   ```text
-   Received container request app_name=ghcr.io/YOUR_GITHUB_USERNAME/fl-client-wasm:latest
-   sent container chunk to MQTT stream
-   ```
-
-**Quick Fix**: For testing, you can reuse the manager's client credentials for the proxy. For production, provision a separate client for the proxy service.
+Check the private mount from `docker/fl.toml.d/proxy.toml` to `/config.toml`.
+Run the provisioning command with the same inventory to recover a missing
+file, then recreate the Proxy. Keep registry authentication separate.
 
 ## Quick Reference
 

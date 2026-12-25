@@ -1,0 +1,11 @@
+// One control channel per deployment. The MQTT topic addresses the record by id.
+entity PropellerChannel in [Tenant] {
+  tenant: Tenant,
+  @unique deployment: String,
+  @length("1,128") name: String,
+  participants: Set<ServiceAccount>,
+};
+action "publish", "subscribe" appliesTo {
+  principal: [ServiceAccount],
+  resource: [PropellerChannel],
+};

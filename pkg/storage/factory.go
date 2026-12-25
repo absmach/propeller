@@ -2,11 +2,13 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"time"
 
+	"github.com/absmach/propeller/pkg/execution"
 	"github.com/absmach/propeller/pkg/job"
 	"github.com/absmach/propeller/pkg/proplet"
 	"github.com/absmach/propeller/pkg/storage/badger"
@@ -16,7 +18,8 @@ import (
 )
 
 type Config struct {
-	Type string `env:"MANAGER_STORAGE_TYPE" envDefault:"memory"`
+	Type             string `env:"MANAGER_STORAGE_TYPE" envDefault:"memory"`
+	DurableExecution bool   `env:"MANAGER_DURABLE_EXECUTION" envDefault:"false"`
 
 	PostgresHost    string `env:"MANAGER_POSTGRES_HOST"    envDefault:"localhost"`
 	PostgresPort    string `env:"MANAGER_POSTGRES_PORT"    envDefault:"5432"`
@@ -36,15 +39,26 @@ type Repositories struct {
 	TaskProplets TaskPropletRepository
 	Jobs         JobRepository
 	Metrics      MetricsRepository
+	// Execution and its shared database are available only in durable mode.
+	// Use ExecutionDB for the registry and adapter-owned transactions.
+	Execution   execution.Store
+	ExecutionDB *sql.DB
 	// Closer closes the underlying persistent storage connection.
 	// It is nil for the in-memory backend.
 	Closer io.Closer
 }
 
 func NewRepositories(cfg Config) (*Repositories, error) {
+	return NewRepositoriesContext(context.Background(), cfg)
+}
+
+func NewRepositoriesContext(ctx context.Context, cfg Config) (*Repositories, error) {
+	if cfg.DurableExecution && cfg.Type != "postgres" {
+		return nil, errors.New("durable execution requires MANAGER_STORAGE_TYPE=postgres")
+	}
 	switch cfg.Type {
 	case "postgres":
-		return newPostgresRepositories(cfg)
+		return newPostgresRepositories(ctx, cfg)
 	case "sqlite":
 		return newSQLiteRepositories(cfg)
 	case "badger":
@@ -56,7 +70,7 @@ func NewRepositories(cfg Config) (*Repositories, error) {
 	}
 }
 
-func newPostgresRepositories(cfg Config) (*Repositories, error) {
+func newPostgresRepositories(ctx context.Context, cfg Config) (*Repositories, error) {
 	db, err := postgres.NewDatabase(
 		cfg.PostgresHost,
 		cfg.PostgresPort,
@@ -70,15 +84,30 @@ func newPostgresRepositories(cfg Config) (*Repositories, error) {
 	}
 
 	repos := postgres.NewRepositories(db)
-
-	return &Repositories{
+	result := &Repositories{
 		Tasks:        &postgresTaskAdapter{repo: repos.Tasks},
 		Proplets:     &postgresPropletAdapter{repo: repos.Proplets},
 		TaskProplets: &postgresTaskPropletAdapter{repo: repos.TaskProplets},
 		Jobs:         &postgresJobAdapter{repo: repos.Jobs},
 		Metrics:      &postgresMetricsAdapter{repo: repos.Metrics},
 		Closer:       db,
-	}, nil
+	}
+	if cfg.DurableExecution {
+		result.ExecutionDB = db.DB.DB
+		if err := execution.Migrate(ctx, result.ExecutionDB); err != nil {
+			_ = db.Close()
+
+			return nil, fmt.Errorf("execution migrations: %w", err)
+		}
+		result.Execution, err = execution.NewPostgresStore(result.ExecutionDB)
+		if err != nil {
+			_ = db.Close()
+
+			return nil, err
+		}
+	}
+
+	return result, nil
 }
 
 func newSQLiteRepositories(cfg Config) (*Repositories, error) {

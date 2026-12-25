@@ -238,12 +238,12 @@ macro_rules! register_plugin {
             _PROPELLER_PLUGIN.get_or_init(::std::default::Default::default)
         }
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         pub extern "C" fn plugin_alloc(len: u32) -> u32 {
             $crate::__private::alloc_impl(len)
         }
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         pub unsafe extern "C" fn plugin_free(ptr: u32, len: u32) {
             if ptr != 0 {
                 // Safety: ptr was returned by alloc_impl(len), which allocates
@@ -253,7 +253,7 @@ macro_rules! register_plugin {
             }
         }
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         pub unsafe extern "C" fn authorize(ptr: u32, len: u32) -> u64 {
             let bytes = $crate::__private::read_bytes(ptr, len);
             let resp =
@@ -271,7 +271,7 @@ macro_rules! register_plugin {
             $crate::__private::write_bytes(&out)
         }
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         pub unsafe extern "C" fn enrich_task(ptr: u32, len: u32) -> u64 {
             let bytes = $crate::__private::read_bytes(ptr, len);
             let resp =
@@ -284,7 +284,7 @@ macro_rules! register_plugin {
             $crate::__private::write_bytes(&out)
         }
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         pub unsafe extern "C" fn on_before_proplet_select(ptr: u32, len: u32) -> u64 {
             let bytes = $crate::__private::read_bytes(ptr, len);
             let resp = match $crate::__private::serde_json::from_slice::<
@@ -299,7 +299,7 @@ macro_rules! register_plugin {
             $crate::__private::write_bytes(&out)
         }
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         pub unsafe extern "C" fn on_before_dispatch(ptr: u32, len: u32) -> u64 {
             let bytes = $crate::__private::read_bytes(ptr, len);
             let resp =
@@ -314,7 +314,7 @@ macro_rules! register_plugin {
             $crate::__private::write_bytes(&out)
         }
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         pub unsafe extern "C" fn on_task_start(ptr: u32, len: u32) {
             let bytes = $crate::__private::read_bytes(ptr, len);
             if let Ok(evt) =
@@ -324,7 +324,7 @@ macro_rules! register_plugin {
             }
         }
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         pub unsafe extern "C" fn on_task_complete(ptr: u32, len: u32) {
             let bytes = $crate::__private::read_bytes(ptr, len);
             if let Ok(evt) =

@@ -1,9 +1,9 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 )
 
 const (
@@ -14,8 +14,6 @@ const (
 	cmdStopUse   = "stop <id>"
 	cmdCreateUse = "create"
 )
-
-var errFailedToWriteConfig = errors.New("failed to write config file")
 
 // writeConfigFile writes content to path, first clearing any directory that
 // Docker Compose may have auto-created at that path (bind mounts do this when
@@ -32,9 +30,30 @@ func writeConfigFile(path string, content []byte) error {
 		}
 	}
 
-	if err := os.WriteFile(path, content, filePermission); err != nil {
-		return fmt.Errorf("failed to create %s file: %w", path, err)
+	// Never truncate the only copy of a journal or publish a partial key.
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".propeller-*")
+	if err != nil {
+		return err
 	}
+	defer os.Remove(tmp.Name())
+	if _, err = tmp.Write(content); err == nil {
+		err = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
 
-	return nil
+	return dir.Sync()
 }

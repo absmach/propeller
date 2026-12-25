@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Propeller execution snapshot",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["function", "taskId", "trigger"],
+  "properties": {
+    "function": {"$ref": "#/$defs/function"},
+    "taskId": {"$ref": "#/$defs/id"},
+    "trigger": {"$ref": "#/$defs/trigger"}
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
+    "witName": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:@-]{0,255}$"},
+    "field": {"type": "string", "pattern": "^event\\.[A-Za-z_][A-Za-z0-9_-]{0,127}$"},
+    "scalar": {"type": ["boolean", "number", "string"]},
+    "valueType": {"enum": ["f64", "bool", "string"]},
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["deadlineMs", "hostCallMs", "memoryBytes", "tableElements", "instances", "inputBytes", "resultBytes"],
+      "properties": {
+        "deadlineMs": {"type": "integer", "minimum": 1, "maximum": 3600000},
+        "hostCallMs": {"type": "integer", "minimum": 1, "maximum": 3600000},
+        "memoryBytes": {"type": "integer", "minimum": 1, "maximum": 4294967296},
+        "tableElements": {"type": "integer", "minimum": 1, "maximum": 1048576},
+        "instances": {"type": "integer", "minimum": 1, "maximum": 1024},
+        "inputBytes": {"type": "integer", "minimum": 1, "maximum": 16777216},
+        "resultBytes": {"type": "integer", "minimum": 1, "maximum": 16777216}
+      }
+    },
+    "function": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "digest", "export", "interfaceVersion", "inputs", "result", "allowedImports", "pool", "limits"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "export": {"$ref": "#/$defs/witName"},
+        "interfaceVersion": {"$ref": "#/$defs/witName"},
+        "inputs": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "type"],
+            "properties": {
+              "name": {"$ref": "#/$defs/id"},
+              "type": {"$ref": "#/$defs/valueType"},
+              "secret": {"type": "boolean"}
+            }
+          }
+        },
+        "result": {"$ref": "#/$defs/valueType"},
+        "allowedImports": {"type": "array", "maxItems": 64, "uniqueItems": true, "items": {"$ref": "#/$defs/witName"}},
+        "pool": {"$ref": "#/$defs/id"},
+        "limits": {"$ref": "#/$defs/limits"}
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "binding"],
+      "properties": {
+        "type": {"enum": ["stream", "atom", "schedule"]},
+        "binding": {"$ref": "#/$defs/id"},
+        "channel": {"$ref": "#/$defs/id"}
+      },
+      "if": {"properties": {"type": {"const": "stream"}}},
+      "then": {"required": ["channel"]},
+      "else": {"not": {"required": ["channel"]}}
+    },
+    "mapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "maxProperties": 1,
+      "properties": {
+        "from": {"$ref": "#/$defs/field"},
+        "value": {"$ref": "#/$defs/scalar"},
+        "secretRef": {"$ref": "#/$defs/id"}
+      }
+    },
+    "trigger": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tenant", "triggerId", "revision", "source", "functionVersion", "inputs", "runAs"],
+      "properties": {
+        "tenant": {"$ref": "#/$defs/id"},
+        "triggerId": {"$ref": "#/$defs/id"},
+        "revision": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+        "source": {"$ref": "#/$defs/source"},
+        "filter": {"type": "object", "maxProperties": 16, "propertyNames": {"$ref": "#/$defs/field"}, "additionalProperties": {"$ref": "#/$defs/scalar"}},
+        "functionVersion": {"$ref": "#/$defs/id"},
+        "inputs": {"type": "object", "maxProperties": 64, "propertyNames": {"$ref": "#/$defs/id"}, "additionalProperties": {"$ref": "#/$defs/mapping"}},
+        "runAs": {"$ref": "#/$defs/id"},
+        "onTrue": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["actionTemplate", "outputId"],
+          "properties": {
+            "actionTemplate": {"$ref": "#/$defs/id"},
+            "outputId": {"$ref": "#/$defs/id"}
+          }
+        }
+      }
+    }
+  }
+}

@@ -8,8 +8,12 @@ networks:
     external: true
     name: propeller-base-net
 
+volumes:
+  propeller-manager-v2-data:
+
 services:
   manager:
+    user: "${PROPELLER_UID:-1000}:${PROPELLER_GID:-1000}"
     image: ghcr.io/absmach/propeller/manager:${PROP_RELEASE_TAG}
     pull_policy: always
     container_name: propeller-manager
@@ -24,17 +28,13 @@ services:
     expose:
       - ${MANAGER_HTTP_PORT}
     ports:
-      - ${MANAGER_HTTP_PORT}:${MANAGER_HTTP_PORT}
+      - 127.0.0.1:${MANAGER_HTTP_PORT}:${MANAGER_HTTP_PORT}
     environment:
       MANAGER_LOG_LEVEL: ${MANAGER_LOG_LEVEL}
       MANAGER_INSTANCE_ID: ${MANAGER_INSTANCE_ID}
       MANAGER_MQTT_ADDRESS: ${MANAGER_MQTT_ADDRESS}
       MANAGER_MQTT_QOS: ${MANAGER_MQTT_QOS}
       MANAGER_MQTT_TIMEOUT: ${MANAGER_MQTT_TIMEOUT}
-      MANAGER_TENANT_ID: ${MANAGER_TENANT_ID}
-      MANAGER_CHANNEL_ID: ${MANAGER_CHANNEL_ID}
-      MANAGER_ENTITY_ID: ${MANAGER_ENTITY_ID}
-      MANAGER_API_KEY: ${MANAGER_API_KEY}
       MANAGER_HTTP_HOST: ${MANAGER_HTTP_HOST}
       MANAGER_HTTP_PORT: ${MANAGER_HTTP_PORT}
       MANAGER_HTTP_SERVER_CERT: ${MANAGER_HTTP_SERVER_CERT}
@@ -42,6 +42,9 @@ services:
       MANAGER_OTEL_URL: ${MANAGER_OTEL_URL}
       MANAGER_TRACE_RATIO: ${MANAGER_TRACE_RATIO}
       JOB_EXECUTION_MODE: ${JOB_EXECUTION_MODE}
+      MANAGER_DURABLE_EXECUTION: ${MANAGER_DURABLE_EXECUTION:-false}
+      MANAGER_EXECUTION_FILE: ${MANAGER_EXECUTION_FILE:-}
+      MANAGER_EXECUTION_AUTH_FILE: ${MANAGER_EXECUTION_AUTH_FILE:-}
       MANAGER_STORAGE_TYPE: ${MANAGER_STORAGE_TYPE:-badger}
       MANAGER_BADGER_PATH: ${MANAGER_BADGER_PATH:-/tmp/badger}
       MANAGER_SQLITE_PATH: ${MANAGER_SQLITE_PATH:-/tmp/propeller.db}
@@ -58,8 +61,12 @@ services:
       # MANAGER_MQTT_TLS_CLIENT_KEY: ${MANAGER_MQTT_TLS_CLIENT_KEY}
       # MANAGER_MQTT_TLS_INSECURE_SKIP_VERIFY: ${MANAGER_MQTT_TLS_INSECURE_SKIP_VERIFY}
     volumes:
+      # Distroless supplies a writable /tmp for any host UID. Keep the
+      # default Badger and SQLite stores across credential remounts.
+      - propeller-manager-v2-data:/tmp
       - type: bind
-        source: ./config.toml
+        source: ${PROPELLER_CONFIG_DIR:-./config.toml.d}/manager.toml
+        read_only: true
         target: /config.toml
         bind:
           create_host_path: false
@@ -89,6 +96,7 @@ services:
   #   2. PROPLET_IMAGE_TAG=latest
   #   3. PROPLET_EXTERNAL_WASM_RUNTIME=wasmtime
   proplet:
+    user: "${PROPELLER_UID:-1000}:${PROPELLER_GID:-1000}"
     image: ${PROPLET_IMAGE}:${PROPLET_IMAGE_TAG}
     pull_policy: always
     container_name: propeller-proplet
@@ -114,10 +122,6 @@ services:
       PROPLET_MQTT_QOS: ${PROPLET_MQTT_QOS}
       PROPLET_MQTT_TIMEOUT: ${PROPLET_MQTT_TIMEOUT}
       PROPLET_LIVELINESS_INTERVAL: ${PROPLET_LIVELINESS_INTERVAL}
-      PROPLET_TENANT_ID: ${PROPLET_TENANT_ID}
-      PROPLET_CHANNEL_ID: ${PROPLET_CHANNEL_ID}
-      PROPLET_ENTITY_ID: ${PROPLET_ENTITY_ID}
-      PROPLET_API_KEY: ${PROPLET_API_KEY}
       PROPLET_HAL_ENABLED: ${PROPLET_HAL_ENABLED}
       PROPLET_HTTP_ENABLED: ${PROPLET_HTTP_ENABLED}
       # Comma-separated boolean WASI features for the external Wasm runtime, e.g. "cli,http".
@@ -150,7 +154,8 @@ services:
       # PROPLET_HTTP_TLS_INSECURE_SKIP_VERIFY: ${PROPLET_HTTP_TLS_INSECURE_SKIP_VERIFY}
     volumes:
       - type: bind
-        source: ./config.toml
+        source: ${PROPELLER_CONFIG_DIR:-./config.toml.d}/proplet-1.toml
+        read_only: true
         target: /home/proplet/config.toml
         bind:
           create_host_path: false
@@ -181,6 +186,7 @@ services:
       - propeller-base-net
 
   proxy:
+    user: "${PROPELLER_UID:-1000}:${PROPELLER_GID:-1000}"
     image: ghcr.io/absmach/propeller/proxy:${PROP_RELEASE_TAG}
     pull_policy: always
     container_name: propeller-proxy
@@ -202,10 +208,6 @@ services:
       PROXY_MQTT_ADDRESS: ${PROXY_MQTT_ADDRESS:-tcp://nginx:1883}
       PROXY_MQTT_QOS: ${PROXY_MQTT_QOS}
       PROXY_MQTT_TIMEOUT: ${PROXY_MQTT_TIMEOUT}
-      PROXY_TENANT_ID: ${PROXY_TENANT_ID}
-      PROXY_CHANNEL_ID: ${PROXY_CHANNEL_ID}
-      PROXY_ENTITY_ID: ${PROXY_ENTITY_ID}
-      PROXY_API_KEY: ${PROXY_API_KEY}
       PROXY_CHUNK_SIZE: ${PROXY_CHUNK_SIZE}
       PROXY_AUTHENTICATE: ${PROXY_AUTHENTICATE}
       PROXY_REGISTRY_TOKEN: ${PROXY_REGISTRY_TOKEN}
@@ -223,7 +225,8 @@ services:
       # PROXY_MQTT_TLS_INSECURE_SKIP_VERIFY: ${PROXY_MQTT_TLS_INSECURE_SKIP_VERIFY}
     volumes:
       - type: bind
-        source: ./config.toml
+        source: ${PROPELLER_CONFIG_DIR:-./config.toml.d}/proxy.toml
+        read_only: true
         target: /config.toml
         bind:
           create_host_path: false

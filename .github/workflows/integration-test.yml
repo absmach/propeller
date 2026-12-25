@@ -13,9 +13,10 @@ concurrency:
 
 jobs:
   integration-test:
-    name: Provision, deploy addition example, verify result
+    name: Verify examples, latent invocation and Proplet restart
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # A cold run builds the pinned Atom V2 image as well as Propeller.
+    timeout-minutes: 90
 
     steps:
       - name: Checkout Code
@@ -29,6 +30,12 @@ jobs:
           # Pin until the dependency ships an LTO-free library.
           go-version: 1.27.3
           cache-dependency-path: go.sum
+
+      - name: Check the evaluate component and invocation assertions
+        run: |
+          go test -mod=readonly ./tools/ci/evaluate
+          bash tools/ci/test-integration-helpers.sh
+          bash tools/ci/test-execution-compose.sh
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -71,21 +78,11 @@ jobs:
       - name: Run integration test
         env:
           PROPELLER_CI_SKIP_BUILD: "1"
+          CI_TEST_MANAGER_ROTATION: "1"
         run: tools/ci/integration-test.sh
 
-      - name: Dump propeller logs
-        if: failure()
-        run: |
-          echo "::group::docker ps -a"
-          docker ps -a || true
-          echo "::endgroup::"
-          for c in propeller-atom propeller-fluxmq-node1 propeller-nginx \
-                   propeller-manager propeller-proplet propeller-proxy; do
-            echo "::group::$c"
-            docker logs --tail 500 "$c" 2>&1 || true
-            echo "::endgroup::"
-          done
-
+      # The harness emits redacted diagnostics before teardown. Raw service
+      # logs may contain credentials, invocation arguments and results.
       - name: Tear down containers
         if: always()
         run: |
