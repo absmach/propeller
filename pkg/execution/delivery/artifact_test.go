@@ -169,6 +169,49 @@ func TestFailedUploadAndCleanup(t *testing.T) {
 	require.Equal(t, execution.Confirmed, a.Lookup(ctx, e))
 }
 
+func TestWinnerInspectionDenial(t *testing.T) {
+	t.Parallel()
+	ctx, db, cfg := t.Context(), database(t), config()
+	e := effect(cfg)
+	inspectErr := delivery.ErrDenied
+	cfg.Authorize = func(_ context.Context, access delivery.Access) error {
+		if access.Operation == delivery.Inspect {
+			return inspectErr
+		}
+
+		return nil
+	}
+	a, _ := artifact(t, db, cfg, "text/csv", func(_ context.Context, _ actions.Effect, w io.Writer) error {
+		_, err := io.WriteString(w, "private")
+
+		return err
+	})
+	require.Equal(t, execution.Refused, a.Send(ctx, e))
+	require.Equal(t, execution.Unknown, a.Lookup(ctx, e))
+	ref, err := a.Winner(ctx, e)
+	require.ErrorIs(t, err, delivery.ErrDenied)
+	require.Empty(t, ref)
+
+	inspectErr = delivery.ErrUnavailable
+	other := effect(cfg)
+	require.Equal(t, execution.Unknown, a.Send(ctx, other))
+	require.Equal(t, execution.Unknown, a.Lookup(ctx, other))
+	inspectErr = nil
+	require.Equal(t, execution.Confirmed, a.Lookup(ctx, other))
+	ref, err = a.Winner(ctx, e)
+	require.NoError(t, err)
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	data, err := a.Download(canceled, e.Tenant, e.Actor, ref)
+	require.ErrorIs(t, err, delivery.ErrUnavailable)
+	require.Empty(t, data)
+	ref.ID = uuid.New()
+	data, err = a.Download(ctx, e.Tenant, e.Actor, ref)
+	require.ErrorIs(t, err, delivery.ErrDenied)
+	require.Empty(t, data)
+}
+
 func TestCleanupRetainsOrphanUntilDirectorySync(t *testing.T) {
 	t.Parallel()
 	ctx, db, cfg := t.Context(), database(t), config()

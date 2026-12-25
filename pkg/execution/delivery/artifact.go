@@ -79,6 +79,9 @@ func (a *Artifact) Download(ctx context.Context, tenant, actor string, ref Refer
 		return nil, ErrDenied
 	}
 	o, err := a.find(ctx, "", ref.ID)
+	if errors.Is(err, ErrUnavailable) {
+		return nil, ErrUnavailable
+	}
 	if err != nil || o.Reference != ref {
 		return nil, ErrDenied
 	}
@@ -181,7 +184,17 @@ func (a *Artifact) Send(ctx context.Context, e actions.Effect) execution.Deliver
 		return execution.Unknown
 	}
 
-	return a.Lookup(ctx, e)
+	// A live send can refuse to release a winner after access is revoked.
+	// Recovery Lookup still needs positive evidence to resolve an attempt.
+	if _, err := a.winner(ctx, e, digest); err != nil {
+		if errors.Is(err, ErrDenied) {
+			return execution.Refused
+		}
+
+		return execution.Unknown
+	}
+
+	return execution.Confirmed
 }
 
 func (a *Artifact) find(ctx context.Context, key string, ref uuid.UUID) (object, error) {

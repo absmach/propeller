@@ -143,12 +143,15 @@ creator and status write, and records redacted download decisions.
   bucket limits CSV to 4 KiB and PDF to 16 KiB. Neither the opaque reference
   nor the notification grants access. Downloads check the authenticated
   caller and current grants before returning any bytes.
-* If the live adapter cannot verify a CSV or PDF promotion, it knows mail
-  has yet to start. It returns `NotSent` for the notification. A retry uses
-  the same business key and verifies any existing winner before continuing.
-  An explicit denial stays refused. An ambiguous mail submission stays
-  `Unknown` and requires receipt lookup. Missing mail evidence after a
-  crash cannot authorize a resend.
+* A denied scheduled request, progress write, file reference write or
+  conflict readback returns `Refused` and stops automatic retry. The same
+  applies to a revoked meter or recipient grant and a denied inspection
+  of a private winner, even immediately after promotion.
+* A temporary outage during preparation or file verification returns
+  `NotSent` because this live attempt has yet to call the mail adapter.
+  A retry uses the same business key and verifies any existing winner.
+  An ambiguous mail submission stays `Unknown` and requires receipt lookup.
+  A denied lookup or missing mail evidence cannot authorize a resend.
 * For the missed occurrence, the test kills a live renderer process after
   nine bytes, verifies no partial reference, then reconstructs the engine.
   A separate local HTTPS sink accepts one POST and drops the response.
@@ -186,12 +189,13 @@ go test -race -count=1 -run TestProjectionPagination ./examples/event-execution/
 ```
 
 With `PROPELLER_EXECUTION_TEST_DSN` set to an isolated PostgreSQL test
-database, the following regression creates a temporary schema. It interrupts
-verification after each artifact promotion, checks that both winners are
-reused, then drops a local TLS mail response and confirms one submission.
+database, the following regressions check grant and writer denials, interrupt
+verification after each artifact promotion, check that both winners are
+reused after an outage, then drop a local TLS mail response and confirm one
+submission. The readback test creates a temporary schema.
 
 ```bash
-go test -race -count=1 -run TestReportReadback ./examples/event-execution/reports
+go test -race -count=1 -run 'TestReport(GrantErrors|Readback)' ./examples/event-execution/reports
 ```
 
 ## Local measurement and limits
