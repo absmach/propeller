@@ -264,15 +264,16 @@ hal-runner:
 	cd examples/hal-runner && cargo build --release
 	cp examples/hal-runner/target/release/hal-runner $(BUILD_DIR)/hal-runner
 
+# Manager plugins expose core Wasm functions to wasmtime.NewModule.
 plugin-auth:
 	mkdir -p $(BUILD_DIR)/plugins
-	cd examples/plugin-auth && cargo build --target wasm32-wasip2 --release
-	cp examples/plugin-auth/target/wasm32-wasip2/release/plugin_auth.wasm $(BUILD_DIR)/plugins/plugin-auth.wasm
+	cd examples/plugin-auth && cargo build --target wasm32-wasip1 --release
+	cp examples/plugin-auth/target/wasm32-wasip1/release/plugin_auth.wasm $(BUILD_DIR)/plugins/plugin-auth.wasm
 
 plugin-proxy:
 	mkdir -p $(BUILD_DIR)/plugins
-	cd examples/plugin-proxy && cargo build --target wasm32-wasip2 --release
-	cp examples/plugin-proxy/target/wasm32-wasip2/release/plugin_proxy.wasm $(BUILD_DIR)/plugins/plugin-proxy.wasm
+	cd examples/plugin-proxy && cargo build --target wasm32-wasip1 --release
+	cp examples/plugin-proxy/target/wasm32-wasip1/release/plugin_proxy.wasm $(BUILD_DIR)/plugins/plugin-proxy.wasm
 
 
 proplet-plugin-example:
