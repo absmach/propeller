@@ -789,3 +789,125 @@ func TestOutcome(t *testing.T) {
 		require.Equal(t, test.message, got)
 	}
 }
+
+// The stub returns runs in the same descending (created_at, run_id) order
+// as Store.List. Tied timestamps require both fields of the exclusive cursor.
+type projectionHistory struct {
+	execution.Store
+	runs        []execution.Run
+	starts      []int
+	unavailable bool
+}
+
+func (h *projectionHistory) List(_ context.Context, tenant string, q execution.History) ([]execution.Run, error) {
+	if tenant != h.runs[0].Tenant || q.Limit != execution.MaxBatch {
+		return nil, execution.ErrInvalid
+	}
+	start := 0
+	if q.Before != nil {
+		for start < len(h.runs) && h.runs[start].ID != q.Before.ID {
+			start++
+		}
+		if start == len(h.runs) || !h.runs[start].CreatedAt.Equal(q.Before.CreatedAt) {
+			return nil, execution.ErrInvalid
+		}
+		start++
+	}
+	h.starts = append(h.starts, start)
+	if h.unavailable {
+		return nil, execution.ErrNotReady
+	}
+	return h.runs[start:min(start+q.Limit, len(h.runs))], nil
+}
+
+func TestProjectionPagination(t *testing.T) {
+	const batch = execution.MaxBatch
+	a := &application{Tenant: "warehouse", Digest: "component", Definition: "energy", dir: t.TempDir(),
+		IDs: map[string]string{"requester": "user", "runner": "service"}}
+	require.NoError(t, os.WriteFile(filepath.Join(a.dir, "writer.token"), []byte("fixture"), 0600))
+	h := &projectionHistory{}
+	for n := 4*batch + 1; n > 0; n-- {
+		h.runs = append(h.runs, execution.Run{
+			RunID: execution.RunID{Tenant: a.Tenant, ID: uuid.UUID{byte(n >> 8), byte(n)}},
+			Actor: "user", Principal: "service", Revision: 1, Digest: a.Digest, TriggerID: "demand",
+			EventID: strconv.Itoa(n), CreatedAt: time.Unix(100, 0), Generation: 2,
+			State: execution.Succeeded, Action: &execution.PendingAction{State: execution.ActionConfirmed},
+		})
+	}
+	h.runs[0].State = execution.Uncertain
+	h.runs[0].Action.State = execution.ActionUncertain
+
+	// Fail the first write of every outcome and its readback. On recovery
+	// enforce Atom's unique step and return the original record on replay.
+	var mu sync.Mutex
+	rows := map[string]record{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body struct {
+			Writes  []struct{ Values record }
+			Filters []struct{ Value string }
+		}
+		if json.NewDecoder(req.Body).Decode(&body) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if req.URL.Path == "/app/write" {
+			values := body.Writes[0].Values
+			key := values["step"].(string)
+			if row, attempted := rows[key]; !attempted {
+				rows[key] = nil
+				w.WriteHeader(http.StatusServiceUnavailable)
+			} else if row != nil {
+				w.WriteHeader(http.StatusConflict)
+			} else {
+				values["tenant"] = a.Tenant
+				rows[key] = values
+				w.WriteHeader(http.StatusCreated)
+			}
+			return
+		}
+		if row := rows[body.Filters[0].Value]; row != nil {
+			_ = json.NewEncoder(w).Encode(record{"items": []record{row}})
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	a.URL = server.URL
+	scan := projectionScan{acknowledged: make(map[string]bool)}
+	poll := func() { scan.poll(t.Context(), a, h) }
+	poll()
+	h.unavailable = true
+	poll()
+	h.unavailable = false
+	for range 8 {
+		poll()
+	}
+	require.Equal(t, []int{0, batch, 0, batch, 0, 2 * batch, 0, 3 * batch, 0, 4 * batch}, h.starts)
+	require.Nil(t, scan.before)
+	require.Len(t, scan.acknowledged, batch) // Only the refreshed head recovered.
+
+	// Restart with no cache. Reconcile the newest run while paging through
+	// the backlog, without allowing a head refresh to reset the cursor.
+	scan = projectionScan{acknowledged: make(map[string]bool)}
+	poll()
+	h.runs[0].State = execution.Succeeded
+	h.runs[0].Action.State = execution.ActionConfirmed
+	for range 7 {
+		poll()
+	}
+	require.Nil(t, scan.before)
+	poll() // Wrap and verify any evicted head steps against Atom.
+	require.Zero(t, h.starts[len(h.starts)-1])
+	require.NotNil(t, scan.before)
+	require.Len(t, scan.acknowledged, len(scan.recent))
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, rows, len(h.runs)+1)
+	for _, run := range h.runs {
+		row := rows[step(run.RunID, run.Generation, string(run.State))]
+		require.Equal(t, "Delivery confirmed", row["message"], run.EventID)
+	}
+	require.Equal(t, "Delivery unconfirmed, checking receipt", rows[step(h.runs[0].RunID, 2, "uncertain")]["message"])
+}

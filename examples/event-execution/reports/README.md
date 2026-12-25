@@ -150,11 +150,17 @@ creator and status write, and records redacted download decisions.
   After another restart, a positive GET confirms that same submission.
   The original reservation stays fenced.
 * The test returns HTTP 503 for status writes and their readbacks during
-  the uncertain delivery and both access denials. On restart the projector
-  rescans one bounded page of run history and appends each outcome once
-  per run and generation. Immutable phase checkpoints identify which step
-  was refused. Only a retryable run reports “retry pending”. Exhausted
-  attempts report failure. The projector never sends or looks up mail.
+  the uncertain delivery and both access denials. The projector rebuilds
+  progress from run history on restart. Immutable phase checkpoints identify
+  which step was refused. Only a retryable run reports “retry pending”.
+  Exhausted attempts report failure. The projector never sends or looks up mail.
+* Each poll reads up to 64 runs and waits 200 ms before the next poll.
+  The projector uses creation time and run ID to page through older runs,
+  refreshing the newest page between older pages. It wraps at the end of
+  history. A failed read retains the cursor. A failed write leaves the step
+  eligible for the next visit. The cache holds 256 acknowledged steps.
+  After eviction or restart, Atom's unique step per run, generation and
+  outcome prevents duplicates.
 * To stop only the morning schedule, authenticate the requester, authorize
   `Pause` on the dedicated `daily` trigger, read its registry generation and
   call `SetLifecycle` with that generation and `execution.Paused`. Keep the
@@ -166,10 +172,17 @@ creator and status write, and records redacted download decisions.
   [schedule contract](../../../pkg/execution/schedules.md) for clock and
   generation semantics.
 
+Run the 257-run pagination regression separately. It uses a simulated
+history store and a local HTTP stub that interrupts each first status write.
+
+```bash
+go test -race -count=1 -run TestProjectionPagination ./examples/event-execution/reports
+```
+
 ## Local measurement and limits
 
 One local race-enabled run on December 25, 2026 with PostgreSQL 15.13 and
-Go 1.27.3 took **37.71 seconds** and measured **586.5 MiB peak RSS**.
+Go 1.27.3 took **41.33 seconds** and measured **608.3 MiB peak RSS**.
 The on-demand and scheduled PDFs were each 728 bytes. The empty PDF was
 653 bytes and the large-input PDF was 701 bytes.
 

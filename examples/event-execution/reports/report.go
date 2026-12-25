@@ -388,26 +388,59 @@ func (a *application) project(ctx context.Context, run execution.Run) error {
 	})
 }
 
-// This fixture fits in one bounded history page. Rebuild the cache on restart
-// and retry unacknowledged writes until Atom confirms the immutable record.
-func (a *application) projectSettled(ctx context.Context, store execution.Store) {
-	projected := map[string]bool{}
-	ticker := time.NewTicker(200 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		page, err := store.List(ctx, a.Tenant, execution.History{Limit: execution.MaxBatch})
-		if err == nil {
-			for _, run := range page {
-				key := step(run.RunID, run.Generation, string(run.State))
-				if !projected[key] && a.project(ctx, run) == nil {
-					projected[key] = true
-				}
+// Cache only recent acknowledgements. Eviction or a restart can repeat an
+// append, which verifies the immutable step in Atom on a conflict.
+type projectionScan struct {
+	before       *execution.Cursor
+	refresh      bool
+	acknowledged map[string]bool
+	recent       [4 * execution.MaxBatch]string
+	next         int
+}
+
+// Read one page per poll. Alternate deeper pages with a fresh head so a
+// long history cannot delay new outcomes for an entire sweep.
+func (s *projectionScan) poll(ctx context.Context, a *application, store execution.Store) {
+	history := execution.History{Limit: execution.MaxBatch}
+	if !s.refresh {
+		history.Before = s.before
+	}
+	page, err := store.List(ctx, a.Tenant, history)
+	if err == nil {
+		if !s.refresh {
+			s.before = nil
+			if len(page) == history.Limit {
+				last := page[len(page)-1]
+				s.before = &execution.Cursor{CreatedAt: last.CreatedAt, ID: last.ID}
 			}
 		}
+		for _, run := range page {
+			if ctx.Err() != nil {
+				return
+			}
+			key := step(run.RunID, run.Generation, string(run.State))
+			if s.acknowledged[key] || a.project(ctx, run) != nil {
+				continue
+			}
+			delete(s.acknowledged, s.recent[s.next])
+			s.recent[s.next] = key
+			s.next = (s.next + 1) % len(s.recent)
+			s.acknowledged[key] = true
+		}
+	}
+	// List errors retain the cursor. Failed writes stay uncached and retry
+	// on the next visit without blocking progress to older runs.
+	s.refresh = history.Before != nil && s.before != nil
+}
+
+func (a *application) projectSettled(ctx context.Context, store execution.Store) {
+	scan := projectionScan{acknowledged: make(map[string]bool)}
+	for ctx.Err() == nil {
+		scan.poll(ctx, a, store)
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-time.After(200 * time.Millisecond):
 		}
 	}
 }
