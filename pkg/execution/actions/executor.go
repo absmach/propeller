@@ -15,7 +15,7 @@ func (e *Executor) fail(ctx context.Context, c execution.Claim, err error) error
 	why := execution.Rejected
 	switch {
 	case errors.Is(err, authz.ErrUnavailable), errors.Is(err, execution.ErrNotReady):
-		why = execution.Unavailable
+		return errors.Join(err, e.store.FailAdmission(ctx, c.Token, execution.Assignment{}, uuid.Nil))
 	case errors.Is(err, execution.ErrUnapproved), errors.Is(err, authz.ErrUnauthorized), errors.Is(err, execution.ErrInactive):
 		why = execution.Denied
 	case errors.Is(err, execution.ErrInvalid):
@@ -73,6 +73,9 @@ func (e *Executor) Apply(ctx context.Context, c execution.Claim) error {
 	outcome, cause := e.deliver(bg, c, p, body, duplicate)
 	if outcome == execution.NotSent && errors.Is(cause, execution.ErrHeld) {
 		return errors.Join(cause, e.store.Release(ctx, c.Token, execution.Assignment{}, w.Action.Key))
+	}
+	if outcome == execution.NotSent && errors.Is(cause, authz.ErrUnavailable) {
+		return errors.Join(cause, e.store.FailAdmission(ctx, c.Token, execution.Assignment{}, w.Action.Key))
 	}
 	if err := e.store.FinishAction(ctx, c.Token, w.Action.Key, outcome); err != nil {
 		// ReapExpired will fence a lost completion as uncertain.

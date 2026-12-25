@@ -194,6 +194,7 @@ type WorkQueue interface {
 	ReapExpired(ctx context.Context, tenant string, limit int) (int64, error)
 	Work(ctx context.Context, tok Token) (Work, error)
 	Release(ctx context.Context, tok Token, worker Assignment, reservedKey uuid.UUID) error
+	FailAdmission(ctx context.Context, tok Token, worker Assignment, reservedKey uuid.UUID) error
 	Fail(ctx context.Context, tok Token, worker Assignment, why Failure) error
 }
 

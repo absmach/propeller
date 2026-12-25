@@ -203,6 +203,12 @@ func (a current) expire(ctx context.Context, tx *sql.Tx) error {
 	}
 	// Without an intent, a crash during a hold is safe to release. Never
 	// infer non-publication from the current trigger after an intent.
+	return a.retryUnsent(ctx, tx, "lease_expired")
+}
+
+// A temporary admission failure can precede the usual lifecycle check.
+// Check the durable hold before spending the retry, even on the final try.
+func (a current) retryUnsent(ctx context.Context, tx *sql.Tx, reason string) error {
 	var hold bool
 	if err := tx.QueryRowContext(ctx, `SELECT `+held+` FROM execution_triggers t
 		WHERE tenant=$1 AND trigger_id=$2`, a.Tenant, a.key.TriggerID).Scan(&hold); err != nil {
@@ -212,21 +218,38 @@ func (a current) expire(ctx context.Context, tx *sql.Tx) error {
 		return a.release(ctx, tx)
 	}
 
-	return a.finish(ctx, tx, Retryable, "lease_expired")
+	return a.finish(ctx, tx, Retryable, reason)
 }
 
 // Release closes an attempt stopped by ErrHeld before any application bytes
 // were sent. Supply the exact committed intent, or zero values before intent.
 // A lost reply or ambiguous publication must never use this path.
 func (s *PostgresStore) Release(ctx context.Context, tok Token, worker Assignment, reservedKey uuid.UUID) error {
+	return s.closeUnsent(ctx, tok, worker, reservedKey, true)
+}
+
+// FailAdmission records a temporary failure before transmission. A durable
+// hold refunds this lease. Otherwise normal retry accounting applies.
+// A worker response or possible send must instead use Fail or FinishAction.
+func (s *PostgresStore) FailAdmission(ctx context.Context, tok Token, worker Assignment, reservedKey uuid.UUID) error {
+	return s.closeUnsent(ctx, tok, worker, reservedKey, false)
+}
+
+func (s *PostgresStore) closeUnsent(ctx context.Context, tok Token, worker Assignment, reservedKey uuid.UUID, observedHold bool) error {
 	return s.withLease(ctx, tok, func(tx *sql.Tx, a current) error {
 		if (a.WorkerID == "" && worker != (Assignment{})) || (a.WorkerID != "" && a.Assignment != worker) ||
 			(a.actionState == ActionSending && a.actionKey != reservedKey) ||
 			(a.actionState != ActionSending && reservedKey != uuid.Nil) {
 			return ErrConflict
 		}
+		if observedHold {
+			return a.release(ctx, tx)
+		}
+		if a.actionState == ActionSending {
+			return a.retryUnsent(ctx, tx, "not_sent")
+		}
 
-		return a.release(ctx, tx)
+		return a.retryUnsent(ctx, tx, string(Unavailable))
 	})
 }
 

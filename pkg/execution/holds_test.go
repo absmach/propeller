@@ -64,6 +64,15 @@ func TestManagedAdmissionHolds(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, batch)
 		observe("", "infinity")
+
+		// If the last authorization probe is unavailable after assignment,
+		// the store must still see the hold before charging the attempt.
+		tok = claim(t, runs, id, execution.Compute)
+		require.NoError(t, runs.Assign(ctx, tok, assignment(s)))
+		observe(failure, "-infinity")
+		require.NoError(t, runs.FailAdmission(ctx, tok, assignment(s), uuid.Nil))
+		require.Equal(t, execution.Queued, get(t, runs, id).State)
+		observe("", "infinity")
 	}
 	// A definite negative observation still closes work, even though the
 	// source sets the same expired lease on temporary and permanent failures.
@@ -90,8 +99,8 @@ func TestHeldLeasePreservesRetryBudget(t *testing.T) {
 	reg := registry(t, db, catalog{s.Trigger.Key: approval(s)}, ready)
 	st, err := reg.Status(ctx, s.Trigger.Key)
 	require.NoError(t, err)
-	for i := range 3 {
-		if i == 2 {
+	for i := range 5 {
+		if i == 2 || i == 4 {
 			require.NoError(t, runs.BeginAction(ctx, tok, key))
 		}
 		st, err = reg.SetLifecycle(ctx, s.Trigger.Key, st.Generation, execution.Paused)
@@ -110,6 +119,11 @@ func TestHeldLeasePreservesRetryBudget(t *testing.T) {
 			require.ErrorIs(t, runs.Release(ctx, tok, execution.Assignment{}, uuid.Nil), execution.ErrConflict)
 			require.ErrorIs(t, runs.Release(ctx, tok, execution.Assignment{}, uuid.New()), execution.ErrConflict)
 			require.NoError(t, runs.Release(ctx, tok, execution.Assignment{}, key))
+		case 3: // Temporary authority failure before reservation.
+			require.NoError(t, runs.FailAdmission(ctx, tok, execution.Assignment{}, uuid.Nil))
+		case 4: // Same outage, but the action already has an unsent intent.
+			require.ErrorIs(t, runs.FailAdmission(ctx, tok, execution.Assignment{}, uuid.New()), execution.ErrConflict)
+			require.NoError(t, runs.FailAdmission(ctx, tok, execution.Assignment{}, key))
 		}
 		st, err = reg.SetLifecycle(ctx, s.Trigger.Key, st.Generation, execution.Active)
 		require.NoError(t, err)

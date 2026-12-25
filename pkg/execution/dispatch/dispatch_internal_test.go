@@ -141,20 +141,32 @@ func TestPauseBeforePublication(t *testing.T) {
 	key := execution.Key{Tenant: c.Tenant, TriggerID: run.TriggerID}
 	st, err := d.registry.Status(ctx, key)
 	require.NoError(t, err)
-	// First pause just before Assign. Then pause after TLS setup, when
-	// the worker is already recorded but nothing has been published.
-	for _, pauseAt := range []int{2, 3} {
+	// Interrupt placement, assignment and the final check after TLS setup.
+	// Temporary authorization failure can mask the hold at each boundary.
+	for _, tc := range []struct {
+		pauseAt int
+		outage  bool
+	}{
+		{2, false}, {3, false}, {1, true}, {2, true}, {3, true},
+	} {
 		checks := 0
 		d.authorize = func(ctx context.Context, run execution.Run, worker string) error {
 			checks++
-			if checks == pauseAt {
+			if checks == tc.pauseAt {
 				st, err = d.registry.SetLifecycle(ctx, key, st.Generation, execution.Paused)
 				require.NoError(t, err)
+				if tc.outage {
+					return execution.ErrNotReady
+				}
 			}
 
 			return permit(ctx, run, worker)
 		}
-		require.ErrorIs(t, d.Dispatch(ctx, c), execution.ErrHeld)
+		want := execution.ErrHeld
+		if tc.outage {
+			want = execution.ErrNotReady
+		}
+		require.ErrorIs(t, d.Dispatch(ctx, c), want)
 		require.Zero(t, invoked.Load())
 		held, err := d.store.Get(ctx, c.RunID)
 		require.NoError(t, err)
@@ -165,7 +177,7 @@ func TestPauseBeforePublication(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "held", a.Outcome)
 		require.NotNil(t, a.FinishedAt)
-		require.Equal(t, pauseAt == 3, a.DispatchedAt != nil)
+		require.Equal(t, tc.pauseAt == 3, a.DispatchedAt != nil)
 		st, err = d.registry.SetLifecycle(ctx, key, st.Generation, execution.Active)
 		require.NoError(t, err)
 		next := claim(t, d, c.RunID)

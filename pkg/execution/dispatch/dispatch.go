@@ -100,7 +100,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, c execution.Claim) error {
 	correlation := bind(a, dep, work.TraceID)
 	until := time.UnixMilli(correlation.ExpiresAtMS)
 	if !time.Now().Before(until) {
-		return d.fail(ctx, c.Token, assignment, execution.Unavailable, execution.ErrNotReady)
+		return errors.Join(execution.ErrNotReady, d.store.FailAdmission(ctx, c.Token, assignment, uuid.Nil))
 	}
 	call, done := context.WithDeadline(ctx, until)
 	defer done()
@@ -117,12 +117,11 @@ func (d *Dispatcher) Dispatch(ctx context.Context, c execution.Claim) error {
 		if errors.Is(refused, execution.ErrHeld) {
 			return errors.Join(refused, d.store.Release(ctx, c.Token, assignment, uuid.Nil))
 		}
-		why := execution.Denied
 		if errors.Is(refused, execution.ErrNotReady) {
-			why = execution.Unavailable
+			return errors.Join(refused, d.store.FailAdmission(ctx, c.Token, assignment, uuid.Nil))
 		}
 
-		return d.fail(ctx, c.Token, assignment, why, refused)
+		return d.fail(ctx, c.Token, assignment, execution.Denied, refused)
 	}
 	if err != nil {
 		return errors.Join(ErrReplyUnknown, err)
@@ -271,12 +270,14 @@ func (d *Dispatcher) checkInvocation(ctx context.Context, tok execution.Token, r
 }
 
 func (d *Dispatcher) beforeSend(ctx context.Context, c execution.Claim, err error) error {
-	why := execution.Unavailable
+	var why execution.Failure
 	switch {
 	case errors.Is(err, execution.ErrUnapproved), errors.Is(err, execution.ErrInactive):
 		why = execution.Denied
 	case errors.Is(err, execution.ErrInvalid), errors.Is(err, execution.ErrMismatch), errors.Is(err, ErrIncompatible):
 		why = execution.Rejected
+	default:
+		return errors.Join(err, d.store.FailAdmission(ctx, c.Token, execution.Assignment{}, uuid.Nil))
 	}
 
 	return d.fail(ctx, c.Token, execution.Assignment{}, why, err)
