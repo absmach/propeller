@@ -64,6 +64,12 @@ type reviewed struct {
 	catalog catalog
 }
 
+// PinnedForCancel keeps the tenant fence and original verified deployment.
+// A withdrawn grant blocks new work but must not prevent interruption.
+func (r reviewed) PinnedForCancel(ctx context.Context, key execution.Key, revision int64) (execution.Snapshot, error) {
+	return r.Registry.Pinned(ctx, key, revision)
+}
+
 func (r reviewed) Pinned(ctx context.Context, key execution.Key, revision int64) (execution.Snapshot, error) {
 	s, err := r.Registry.Pinned(ctx, key, revision)
 	if err != nil {

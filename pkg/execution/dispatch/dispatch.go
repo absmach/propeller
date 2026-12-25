@@ -46,7 +46,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, c execution.Claim) error {
 	}
 	ctx, stop := context.WithDeadline(ctx, *work.LeaseUntil)
 	defer stop()
-	dep, err := d.pinned(ctx, work.Run)
+	dep, err := pinned(ctx, d.registry.Pinned, work.Run)
 	if err != nil {
 		return d.beforeSend(ctx, c, err)
 	}
@@ -131,7 +131,11 @@ func (d *Dispatcher) Cancel(ctx context.Context, id execution.RunID, generation 
 	if err != nil {
 		return ErrCancelUnknown
 	}
-	dep, err := d.pinned(ctx, r)
+	lookup := d.registry.Pinned
+	if history, ok := d.registry.(cancellationHistory); ok {
+		lookup = history.PinnedForCancel
+	}
+	dep, err := pinned(ctx, lookup, r)
 	if err != nil {
 		return ErrCancelUnknown
 	}
@@ -154,9 +158,18 @@ func (d *Dispatcher) Cancel(ctx context.Context, id execution.RunID, generation 
 	return ErrCancelUnknown
 }
 
-func (d *Dispatcher) pinned(ctx context.Context, r execution.Run) (deployment, error) {
+// A deployment can withdraw permission for new dispatches while an old
+// assignment is still running. Its verified snapshot remains necessary for
+// the cancellation frame, after tenant authorization and durable fencing.
+type cancellationHistory interface {
+	PinnedForCancel(ctx context.Context, key execution.Key, revision int64) (execution.Snapshot, error)
+}
+
+type snapshotLookup func(context.Context, execution.Key, int64) (execution.Snapshot, error)
+
+func pinned(ctx context.Context, lookup snapshotLookup, r execution.Run) (deployment, error) {
 	key := execution.Key{Tenant: r.Tenant, TriggerID: r.TriggerID}
-	s, err := d.registry.Pinned(ctx, key, r.Revision)
+	s, err := lookup(ctx, key, r.Revision)
 	if err != nil {
 		return deployment{}, err
 	}

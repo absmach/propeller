@@ -128,6 +128,11 @@ the evidence using `FinishAction`. A callback error alone never determines
 a delivery outcome. A lost send stays uncertain after reaping until an
 authorized reconciler verifies the original key at the destination.
 
+Keep the original worker route and certificate pin during a rollout until
+old attempts finish or are canceled. Withdrawing a grant stops new calls
+and pending effects. An authorized cancellation can still interrupt the
+original assignment using its tenant-scoped historical snapshot.
+
 To roll back, stop intake and scheduling, cancel the group and wait for
 `Start` to return `ctx.Err()` before closing storage. This cancels work,
 calls `StopClaims` and joins the processors. Keep the ledger, pinned
