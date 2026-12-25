@@ -13,6 +13,7 @@ import (
 var (
 	ErrGap          = errors.New("stream retention gap")
 	ErrBackpressure = execution.ErrStreamCapacity
+	ErrRulePending  = errors.New("stream waiting for Atom rule reconciliation")
 )
 
 const position = `tenant=$1 AND binding=$2 AND channel=$3 AND group_name=$4`
@@ -53,8 +54,35 @@ func (e *event) fence(ctx context.Context, tx *sql.Tx) error {
 	if v.epoch != e.epoch || !e.until.IsZero() && !e.until.After(v.now) {
 		return errChanged
 	}
+	if expiry := e.index.firstExpiry; expiry.Valid && !expiry.Time.After(v.now) {
+		if err := e.checkHolds(ctx, tx); err != nil {
+			return err
+		}
+	}
 	if v.refresh != e.index.refresh {
 		return e.checkRenewals(ctx, tx)
+	}
+
+	return nil
+}
+
+// A transient hold must not turn a reading into a permanent empty or
+// partial receipt. The failure can change while atom_until stays at
+// -infinity, so consult the current binding before moving this cursor.
+func (e *event) checkHolds(ctx context.Context, tx *sql.Tx) error {
+	src := e.input.Source
+	var waiting bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 `+activeRoute+`
+        AND t.atom_until <= statement_timestamp() AND EXISTS (
+            SELECT FROM execution_atom_bindings b
+            WHERE b.tenant=t.tenant AND b.trigger_id=t.trigger_id
+            AND b.failure IN ('','unavailable','changed','not_ready')
+        ))`, e.input.Tenant, src.Binding, src.Channel).Scan(&waiting)
+	if err != nil {
+		return err
+	}
+	if waiting {
+		return ErrRulePending
 	}
 
 	return nil

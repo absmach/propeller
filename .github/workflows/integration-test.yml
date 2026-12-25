@@ -35,6 +35,7 @@ jobs:
         run: |
           go test -mod=readonly ./tools/ci/evaluate
           bash tools/ci/test-integration-helpers.sh
+          bash tools/ci/test-execution-compose.sh
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable

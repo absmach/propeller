@@ -66,7 +66,9 @@ the subtopics use different queues.
    With the [Compose overlay](../../docker/compose.execution.yaml), a file
    under `MANAGER_AUTH_DIR/runtime.json` mounts at
    `/run/authority/runtime.json`. Validate the resolved configuration
-   privately. Start one instance, check the operator routes and make a
+   privately. That overlay configures Manager only. For a worker on the
+   same Compose network, also follow the [worker setup](#compose-worker).
+   Start one instance, check the operator routes and make a
    controlled test input before expanding. Startup validates authorities
    and reserves Atom-managed keys before enabling operator writes.
    Reload deployment files by restarting Manager. An upstream rule edit
@@ -115,6 +117,41 @@ looks up evidence. Verify the destination before any manual intervention
 on an unresolved send. Budget Atom request capacity for all replicas,
 including token introspection under the admin route limit. An unavailable
 check cannot authorize a dispatch.
+
+## Compose worker
+
+The optional [worker overlay](../../docker/compose.execution-worker.yaml)
+enables the private listener on the provisioned Proplet and selects
+embedded Wasmtime. It changes the runtime for ordinary tasks on that
+worker too. Use a dedicated worker if those tasks require the external
+runtime. To use a separately managed worker, omit this layer.
+
+1. Provision the control stack and the worker's `proplet-1.toml`. Follow the
+   [private Manager setup](../../pkg/execution/authz/README.md) and
+   [dispatch certificate instructions](../../pkg/execution/dispatch/README.md).
+   Set `MANAGER_EXECUTION_IMAGE` and `PROPLET_EXECUTION_IMAGE` to compatible
+   images built from this revision. Pin both. Set `MANAGER_EXECUTION_FILE`
+   to `/run/authority/runtime.json` once ready to start the loops.
+2. Set `PROPLET_EXECUTION_DIR` to a separate absolute directory outside the
+   build context. Provide `ca.crt` for verifying the Manager client,
+   `server.crt` and `server.key`. Make the files readable by the worker.
+   Set `PROPLET_EXECUTION_MANAGER_SHA256` to the 64 hex digits of the
+   Manager client certificate fingerprint. Keep its private key on Manager.
+3. Set `PROPLET_EXECUTION_TENANT` and `PROPLET_EXECUTION_POOL` to the
+   approved application tenant and pool. Match the provisioned worker's
+   entity ID in Manager's deployment. Reserve `172.30.0.203` or change
+   `PROPLET_PRIVATE_IP`. Use that IP and port 9443 for the worker address
+   with the certificate DNS name as `serverName` and the worker leaf pin.
+   Restrict access to Manager. The overlay publishes no worker control port.
+4. Validate all layers from the repository root. Use these same layers
+   when starting the worker and Manager. Check worker readiness before
+   enabling live readers. Stop and drain the scope before removing the
+   overlay or changing the runtime.
+
+```sh
+docker compose --env-file docker/.env -f docker/compose.propeller.yaml \
+  -f docker/compose.execution.yaml -f docker/compose.execution-worker.yaml config --quiet
+```
 
 ## Roll back
 

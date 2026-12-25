@@ -90,6 +90,9 @@ any rollout. Normal teardown stops the processes and removes temporary data.
   guard and a separate stale Atom create must refuse the old effect. The
   next 97 °C reading returns false with the same digest. The target removes
   the relays before the timed Manager bursts.
+* After the measurements, stop the north worker until the rule reports
+  `not_ready`. A new 101 °C reading reaches telemetry while Manager holds
+  the stream offset. Restarting the worker produces exactly one more alarm.
 * A below-absolute-zero sensor error exercises a real Wasmtime trap.
   A different unit is filtered, a string in a numeric field is rejected,
   a revoked south writer cannot apply a positive result, and a disabled
@@ -178,6 +181,11 @@ handled only by the previous writer and one payload rejection. South
 stored all 26 inputs and 26 receipts. North had 40 alarm keys, each with
 one transition and one delivery. South had none. The first three readings
 produced just one visible alarm before later, separate test cases.
+
+The worker outage check was added after this sample. It runs after the
+timed phases and adds one North reading, receipt and alarm. With that check,
+expect 49 North readings, 36 receipts and 41 distinct alarms. The other
+counts stay the same.
 
 | Scenario | Alarms/s | p50 / p95 / p99 ms | SQL calls/input, Atom / Manager | Backlog | Catch-up ms | CPU cores | Peak RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

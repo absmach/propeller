@@ -180,6 +180,79 @@ func TestLeaseRenewalAndLocalReselection(t *testing.T) {
 	require.Zero(t, m.Status().Retries)
 }
 
+func TestTransientRuleHoldsCursor(t *testing.T) {
+	t.Parallel()
+	ctx, db, c := t.Context(), database(t), config()
+	publish(t, db, fixture(t, c), 0)
+	// A second matching rule must not create a partial receipt.
+	second := fixture(t, c)
+	second.Trigger.TriggerID = "second"
+	publish(t, db, second, 0)
+	_, err := db.ExecContext(ctx, `INSERT INTO execution_atom_bindings
+        (tenant,trigger_id,binding,model,key_field,failure)
+        VALUES ($1,'reading','settings','Rule','name','')`, c.Tenant)
+	require.NoError(t, err)
+	m := reader(t, c, db, &gate{})
+	require.NoError(t, m.process(ctx, delivery(c, 0)))
+	_, err = db.ExecContext(ctx, `UPDATE execution_triggers SET atom_until='-infinity' WHERE trigger_id='reading'`)
+	require.NoError(t, err)
+	for _, reason := range []string{"", "changed", "unavailable", "not_ready"} {
+		_, err = db.ExecContext(ctx, "UPDATE execution_atom_bindings SET failure=$1", reason)
+		require.NoError(t, err)
+		pending := event{offset: 1}
+		require.NoError(t, m.prepare(ctx, &pending, delivery(c, 1)))
+		_, _, err = m.commit(ctx, &pending)
+		require.ErrorIs(t, err, ErrRulePending)
+		require.EqualValues(t, 1, query(t, db, "SELECT next_offset FROM execution_stream_positions"))
+		require.EqualValues(t, 1, query(t, db, "SELECT count(*) FROM execution_receipts"))
+	}
+	done := make(chan error, 1)
+	go func() { done <- m.process(ctx, delivery(c, 1)) }()
+	require.Eventually(t, func() bool { return m.Status().LastError == ErrRulePending.Error() }, 3*time.Second, time.Millisecond)
+	_, err = db.ExecContext(ctx, `UPDATE execution_atom_bindings SET failure='';
+        UPDATE execution_triggers SET atom_until=now()+interval '1 minute' WHERE trigger_id='reading'`)
+	require.NoError(t, err)
+	select {
+	case err = <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("held delivery did not resume after renewal")
+	}
+	require.NoError(t, m.process(ctx, delivery(c, 1)))
+	require.EqualValues(t, 4, query(t, db, "SELECT count(*) FROM execution_runs"))
+	require.EqualValues(t, 2, m.Status().NextOffset)
+}
+
+func TestDefinitiveRuleDecisionsReleaseCursor(t *testing.T) {
+	t.Parallel()
+	ctx, db, c := t.Context(), database(t), config()
+	publish(t, db, fixture(t, c), 0)
+	_, err := db.ExecContext(ctx, `INSERT INTO execution_atom_bindings
+        (tenant,trigger_id,binding,model,key_field,failure)
+        VALUES ($1,'reading','settings','Rule','name','')`, c.Tenant)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, "UPDATE execution_triggers SET atom_until=now()-interval '1 minute'")
+	require.NoError(t, err)
+	m := reader(t, c, db, &gate{})
+	var pending event
+	require.NoError(t, m.prepare(ctx, &pending, delivery(c, 0)))
+	_, _, err = m.commit(ctx, &pending)
+	require.ErrorIs(t, err, ErrRulePending)
+	_, err = db.ExecContext(ctx, "UPDATE execution_triggers SET atom_until='-infinity'")
+	require.NoError(t, err)
+	for offset, reason := range []string{"disabled", "missing_or_hidden", "denied"} {
+		_, err = db.ExecContext(ctx, "UPDATE execution_atom_bindings SET failure=$1", reason)
+		require.NoError(t, err)
+		require.NoError(t, m.process(ctx, delivery(c, int64(offset))))
+	}
+	_, err = db.ExecContext(ctx, `UPDATE execution_atom_bindings SET failure='not_ready';
+        UPDATE execution_triggers SET lifecycle='paused'`)
+	require.NoError(t, err)
+	require.NoError(t, m.process(ctx, delivery(c, 3)))
+	require.EqualValues(t, 4, m.Status().NextOffset)
+	require.Zero(t, query(t, db, "SELECT count(*) FROM execution_runs"))
+}
+
 func TestLeaseExpiryFence(t *testing.T) {
 	t.Parallel()
 	ctx, db, c := t.Context(), database(t), config()

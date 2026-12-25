@@ -116,8 +116,9 @@ type candidate struct {
 // Epoch equality avoids scanning the registry on cache hits. The final epoch
 // fence also catches a first activation when no candidate existed before.
 type index struct {
-	refresh int64
-	entries []candidate
+	refresh     int64
+	entries     []candidate
+	firstExpiry sql.NullTime
 }
 
 type version struct {
@@ -138,13 +139,15 @@ func generation(ctx context.Context, db queryer, tenant string) (version, error)
 	return v, err
 }
 
-const eligibleRoute = `FROM execution_triggers t JOIN execution_trigger_versions v
+const activeRoute = `FROM execution_triggers t JOIN execution_trigger_versions v
         ON (t.tenant,t.trigger_id,t.active_revision)=(v.tenant,v.trigger_id,v.revision)
         JOIN execution_functions f ON (v.tenant,v.function_version)=(f.tenant,f.version)
         WHERE t.tenant=$1 AND t.lifecycle='active' AND v.verified
-        AND COALESCE((to_jsonb(t)->>'atom_until')::timestamptz > statement_timestamp(), true)
         AND v.definition->'source'->>'type'='stream'
         AND v.definition->'source'->>'binding'=$2 AND v.definition->'source'->>'channel'=$3`
+
+const eligibleRoute = activeRoute + `
+        AND COALESCE((to_jsonb(t)->>'atom_until')::timestamptz > statement_timestamp(), true)`
 
 func (m *Manager) refresh(ctx context.Context, revision int64) error {
 	if revision == m.cache.refresh {
@@ -179,6 +182,13 @@ func (m *Manager) refresh(ctx context.Context, revision int64) error {
 		next.entries = append(next.entries, item)
 	}
 	if err := rows.Err(); err != nil {
+		return err
+	}
+	// Include held versions omitted above. Clamp -infinity to an already
+	// expired timestamp. A healthy cache hit needs no extra registry lookup.
+	err = m.db.QueryRowContext(ctx, `SELECT min(GREATEST((to_jsonb(t)->>'atom_until')::timestamptz, 'epoch'::timestamptz))
+        `+activeRoute+` AND to_jsonb(t)->>'atom_until' IS NOT NULL`, c.Tenant, c.Binding, c.Channel).Scan(&next.firstExpiry)
+	if err != nil {
 		return err
 	}
 	m.cache = next

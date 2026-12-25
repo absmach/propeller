@@ -353,6 +353,21 @@ def journey(auth, work, _control, _admin, mqtt, _mqtt5, manager, url, admin, dev
                 expected.extend(benchmark(h, devices, mode))
             a.reconcile(expected)
             b.reconcile([])
+            h.caught_up(a)
+            a.worker.close()
+            h.active(a, "not_ready")
+            (held,) = publish(a, devices, [101], "worker-outage")
+            wait(lambda: saved(a), "telemetry during worker outage")
+            assert h.sql(
+                "select next_offset from execution_stream_positions where tenant=%s and group_name=%s",
+                (a.tenant, "propeller-live-" + h.group),
+            ).fetchone() == (held,)
+            a.start()
+            h.active(a)
+            assert h.result(a, held)[5] == "confirmed"
+            expected.append(held)
+            a.reconcile(expected)
+            print("PASS worker outage held the cursor, telemetry continued and recovery committed one alarm")
             (broken,) = publish(a, devices, [-999], "trap")
             assert h.result(a, broken, "failed")[2:] == (1, "rejected", None, None, None)
             publish(a, devices, [101], "filtered", unit="F")

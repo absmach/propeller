@@ -196,7 +196,13 @@ def comparison_role(h, tenant):
     h.sql("alter role comparison set default_transaction_read_only = on")
     h.sql("alter role comparison set search_path = comparison")
     h.sql("create schema comparison")
-    for table in ("execution_stream_epochs", "execution_functions", "execution_triggers", "execution_trigger_versions"):
+    for table in (
+        "execution_stream_epochs",
+        "execution_functions",
+        "execution_triggers",
+        "execution_trigger_versions",
+        "execution_atom_bindings",
+    ):
         columns = (
             "*"
             if table != "execution_trigger_versions"
@@ -204,6 +210,8 @@ def comparison_role(h, tenant):
                 "tenant,trigger_id,revision,function_version,task_id,verified,(definition::jsonb - 'onTrue')::json as definition"
             )
         )
+        if table == "execution_atom_bindings":
+            columns = "tenant,trigger_id,failure"
         h.sql(
             sql.SQL("create view comparison.{0} as select {1} from public.{0} where tenant={2}").format(
                 sql.Identifier(table), sql.SQL(columns), sql.Literal(tenant)

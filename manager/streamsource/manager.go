@@ -118,7 +118,10 @@ func (m *Manager) Start(ctx context.Context) error {
 
 			return nil
 		}
-		m.status.LastError = err.Error()
+		m.status.LastError = ErrBackpressure.Error()
+		if errors.Is(err, ErrRulePending) {
+			m.status.LastError = ErrRulePending.Error()
+		}
 		if m.status.NextOffset > before {
 			attempt = 0
 		}
@@ -300,7 +303,7 @@ func (m *Manager) process(ctx context.Context, d amqp.Delivery) error {
 
 			continue
 		}
-		if !errors.Is(err, ErrBackpressure) {
+		if !errors.Is(err, ErrBackpressure) && !errors.Is(err, ErrRulePending) {
 			if err == nil {
 				m.observe(&e, after, duplicate)
 			}
@@ -308,7 +311,7 @@ func (m *Manager) process(ctx context.Context, d amqp.Delivery) error {
 			return err
 		}
 		m.mu.Lock()
-		m.status.LastError = ErrBackpressure.Error()
+		m.status.LastError = err.Error()
 		m.mu.Unlock()
 		select {
 		case <-ctx.Done():

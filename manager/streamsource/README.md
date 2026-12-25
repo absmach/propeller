@@ -139,6 +139,14 @@ checkpoint and receipts. Do not turn on a second independent effect writer.
   Extending a valid Atom lease refreshes cached deadlines without interrupting
   in-flight authorization. When the refresh counter changes, the consumer
   checks for a route that became eligible again after its old deadline.
+  After a previously active Atom rule loses its lease, an unavailable
+  source, changing revision or temporary worker readiness failure holds
+  the whole route at that offset. The reader retries once per second with
+  fresh service authorization and no open database transaction. It must
+  observe renewal or a definitive decision before advancing. Disabled,
+  deleted, denied and operator-paused rules remain excluded. Read-only
+  comparison roles need tenant-scoped access to the tenant, trigger_id
+  and failure columns of `execution_atom_bindings` for this check.
   A final check rolls back stale selections,
   including empty ones. On a race with publication, expiry or a competing
   receipt, reselect and reauthorize up to twice on the same connection

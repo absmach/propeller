@@ -1,0 +1,31 @@
+# Copyright (c) Abstract Machines
+# SPDX-License-Identifier: Apache-2.0
+
+# Optional third layer after compose.propeller.yaml and compose.execution.yaml.
+# The dedicated execution listener is private to the control network.
+services:
+  manager:
+    image: ${MANAGER_EXECUTION_IMAGE:?select a Manager image with durable execution}
+    pull_policy: missing
+  proplet:
+    image: ${PROPLET_EXECUTION_IMAGE:?select a Proplet image with embedded Wasmtime}
+    pull_policy: missing
+    networks:
+      propeller-base-net:
+        ipv4_address: ${PROPLET_PRIVATE_IP:-172.30.0.203}
+    environment:
+      PROPLET_EXTERNAL_WASM_RUNTIME: ""
+      PROPLET_EXECUTION_LISTEN: "${PROPLET_PRIVATE_IP:-172.30.0.203}:9443"
+      PROPLET_EXECUTION_TENANT: ${PROPLET_EXECUTION_TENANT:?set the application tenant}
+      PROPLET_EXECUTION_POOL: ${PROPLET_EXECUTION_POOL:?set the approved worker pool}
+      PROPLET_EXECUTION_MANAGER_SHA256: ${PROPLET_EXECUTION_MANAGER_SHA256:?pin the Manager client certificate}
+      PROPLET_EXECUTION_CA: /run/worker/ca.crt
+      PROPLET_EXECUTION_CERT: /run/worker/server.crt
+      PROPLET_EXECUTION_KEY: /run/worker/server.key
+    volumes:
+      - type: bind
+        source: ${PROPLET_EXECUTION_DIR:?mount the private worker credentials}
+        target: /run/worker
+        read_only: true
+        bind:
+          create_host_path: false
