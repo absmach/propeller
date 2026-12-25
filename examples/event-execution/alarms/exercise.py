@@ -277,6 +277,8 @@ def journey(auth, work, _control, _admin, mqtt, _mqtt5, manager, url, admin, dev
             a.relay.release.set()
             refused = h.result(a, stale, "failed")
             assert refused[:6] == (a.relay.run, 1, 2, "refused", "true", "failed")
+            # The Manager must reject the stale effect before the Atom write.
+            assert all(key != a.key(stale) for key, _ in h.proxy.posts)
             a.write("writer", a.group(stale, 97, 1, 90), 403)
             (fresh,) = publish(a, devices, [97], "edited")
             assert h.result(a, fresh)[1:6] == (2, 1, "", "false", None)
