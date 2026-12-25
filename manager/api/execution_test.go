@@ -735,12 +735,74 @@ func TestOperatorUncertainAndMetrics(t *testing.T) {
 	require.Contains(t, other, "\npropeller_execution_ready_workers_known 0")
 	require.NotContains(t, other, "\npropeller_execution_ready_workers ")
 	require.NotContains(t, other, "\npropeller_execution_duplicates_suppressed_total ")
+	// A source outage defers dispatch without advancing the schedule.
+	_, err = f.db.ExecContext(ctx, `INSERT INTO execution_atom_bindings (tenant,trigger_id,binding,model,key_field,failure)
+ VALUES ($1,$2,'source','Rule','id','unavailable')`, id.Tenant, trigger)
+	require.NoError(t, err)
+	_, err = f.db.ExecContext(ctx, "UPDATE execution_schedules SET retry_at=now()+interval '1 hour' WHERE tenant=$1", id.Tenant)
+	require.NoError(t, err)
+	_, err = f.db.ExecContext(ctx, "UPDATE execution_triggers SET atom_until='-infinity' WHERE tenant=$1 AND trigger_id=$2", id.Tenant, trigger)
+	require.NoError(t, err)
+	held, err := f.client.Metrics(ctx)
+	require.NoError(t, err)
+	require.Contains(t, held, "\npropeller_execution_backlog 0\n")
+	require.Contains(t, held, "\npropeller_execution_overdue_schedules 1\n")
+	require.Contains(t, held, "\npropeller_execution_source_held_overdue_schedules 1\n")
+	require.Contains(t, held, "\npropeller_execution_blocked_schedules 0\n")
+	require.Contains(t, text, "\npropeller_execution_source_held_overdue_schedules 0\n")
+	other, err = f.as(t, "operator1").Metrics(ctx)
+	require.NoError(t, err)
+	require.Contains(t, other, "\npropeller_execution_overdue_schedules 0\n")
+	require.Contains(t, other, "\npropeller_execution_source_held_overdue_schedules 0\n")
 	_, err = f.client.Pause(ctx, trigger, generation)
 	require.NoError(t, err)
 	paused, err := f.client.Metrics(ctx)
 	require.NoError(t, err)
 	require.Contains(t, paused, "\npropeller_execution_backlog 0")
 	require.Contains(t, paused, "\npropeller_execution_overdue_schedules 0")
+	require.Contains(t, paused, "\npropeller_execution_source_held_overdue_schedules 0\n")
+}
+
+func TestOperatorOverdueSourceState(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, failure string
+		superseded    bool
+		want          string
+	}{
+		{"expired lease", "", false, "1"},
+		{"temporarily unavailable", "unavailable", false, "1"},
+		{"disabled", "disabled", false, "0"},
+		{"superseded during outage", "unavailable", true, "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, f := t.Context(), newOperator(t)
+			generation := f.publish(t, trigger)
+			s := f.snapshot
+			_, err := f.db.ExecContext(ctx, `INSERT INTO execution_schedules(tenant,schedule_id,trigger_id,revision,actor,principal,zone,recurrence,policy,catch_up_limit,window_seconds,evaluated_at,next_due)
+ VALUES ($1,'daily',$2,$3,'actor','principal','UTC','0 8 * * *','once',0,0,now()-interval '1 day',now()-interval '1 hour')`,
+				s.Trigger.Tenant, trigger, s.Trigger.Revision)
+			require.NoError(t, err)
+			if tc.superseded {
+				s.Trigger.Revision++
+				draft, err := f.registry.Save(ctx, s.Trigger.Key, generation, s)
+				require.NoError(t, err)
+				_, err = f.registry.Activate(ctx, s.Trigger.Key, draft.Generation, s.Trigger.Revision)
+				require.NoError(t, err)
+			}
+			_, err = f.db.ExecContext(ctx, `WITH binding AS (
+ INSERT INTO execution_atom_bindings (tenant,trigger_id,binding,model,key_field,failure)
+ VALUES ($1,$2,'source','Rule','id',$3) RETURNING tenant,trigger_id
+) UPDATE execution_triggers t SET atom_until='-infinity' FROM binding b
+ WHERE (t.tenant,t.trigger_id)=(b.tenant,b.trigger_id)`, s.Trigger.Tenant, trigger, tc.failure)
+			require.NoError(t, err)
+			metrics, err := f.client.Metrics(ctx)
+			require.NoError(t, err)
+			require.Contains(t, metrics, "\npropeller_execution_source_held_overdue_schedules "+tc.want+"\n")
+			require.Contains(t, metrics, "\npropeller_execution_overdue_schedules "+tc.want+"\n")
+		})
+	}
 }
 
 func TestOperatorFailClosed(t *testing.T) {
