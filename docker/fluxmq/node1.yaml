@@ -1,7 +1,9 @@
 # Copyright (c) Abstract Machines
 # SPDX-License-Identifier: Apache-2.0
 
-server:
+# Dedicated control plane. Never attach device streams or application queues.
+server: # Explicitly disable default administrative and AMQP listeners.
+  admin_api_addr: ""
   mqtt:
     tcp:
       v3:
@@ -33,11 +35,11 @@ server:
       addr: "0.0.0.0:5683"
   amqp:
     plain:
-      addr: "0.0.0.0:5672"
+      addr: ""
       max_connections: 10000
   amqp091:
     plain:
-      addr: "0.0.0.0:5682"
+      addr: ""
   health_addr: "0.0.0.0:8081"
   health_enabled: true
   shutdown_timeout: 30s
@@ -81,27 +83,6 @@ queues:
     topics:
       - "$queue/#"
     reserved: true
-  - name: "events"
-    topics:
-      - "$queue/events/#"
-    type: "stream"
-    retention:
-      max_age: 168h
-      max_length_bytes: 1073741824
-  - name: "writers"
-    topics:
-      - "$queue/writers/#"
-    type: "stream"
-    retention:
-      max_age: 24h
-      max_length_bytes: 1073741824
-  - name: "alarms"
-    topics:
-      - "$queue/alarms/#"
-    type: "stream"
-    retention:
-      max_age: 24h
-      max_length_bytes: 1073741824
 
 auth:
   # FluxMQ delegates connect-time authentication and per-topic authorization to
@@ -123,4 +104,4 @@ auth:
       http: true
       coap: true
       amqp: true
-      amqp091: false
+      amqp091: true

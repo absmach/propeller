@@ -100,8 +100,7 @@ services:
         condition: service_started
     restart: on-failure
     ports:
-      - "${MG_COAP_PORT}:5683/udp"
-      - "127.0.0.1:${MG_FLUXMQ_API_PORT}:8082"
+      - "127.0.0.1:${MG_COAP_PORT}:5683/udp"
     networks:
       propeller-base-net:
         ipv4_address: 172.30.0.201
@@ -145,7 +144,6 @@ services:
       - 127.0.0.1:${MG_NGINX_MQTT_PORT}:${MG_NGINX_MQTT_PORT}
       - 127.0.0.1:${MG_NGINX_MQTT_V5_PORT}:${MG_NGINX_MQTT_V5_PORT}
       - 127.0.0.1:${MG_NGINX_MQTTS_PORT}:${MG_NGINX_MQTTS_PORT}
-      - 127.0.0.1:${MG_NGINX_AMQP_PORT}:${MG_NGINX_AMQP_PORT}
     networks:
       - propeller-base-net
     environment:
@@ -154,7 +152,6 @@ services:
       MG_NGINX_MQTT_PORT: ${MG_NGINX_MQTT_PORT}
       MG_NGINX_MQTT_V5_PORT: ${MG_NGINX_MQTT_V5_PORT}
       MG_NGINX_MQTTS_PORT: ${MG_NGINX_MQTTS_PORT}
-      MG_NGINX_AMQP_PORT: ${MG_NGINX_AMQP_PORT}
     depends_on:
       - fluxmq-node1
     ulimits:

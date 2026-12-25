@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -16,6 +18,7 @@ import (
 	"github.com/absmach/propeller/manager"
 	"github.com/absmach/propeller/manager/api"
 	"github.com/absmach/propeller/manager/middleware"
+	"github.com/absmach/propeller/pkg/execution/authz"
 	"github.com/absmach/propeller/pkg/mqtt"
 	"github.com/absmach/propeller/pkg/plugin"
 	"github.com/absmach/propeller/pkg/scheduler"
@@ -39,6 +42,8 @@ const (
 )
 
 type config struct {
+	ExecutionAuthFile string `env:"MANAGER_EXECUTION_AUTH_FILE"`
+
 	LogLevel        string        `env:"MANAGER_LOG_LEVEL"              envDefault:"info"`
 	MQTTAddress     string        `env:"MANAGER_MQTT_ADDRESS"           envDefault:"tcp://localhost:1883"`
 	MQTTQoS         uint8         `env:"MANAGER_MQTT_QOS"               envDefault:"2"`
@@ -98,6 +103,14 @@ func main() {
 	defer stop()
 	g, ctx := errgroup.WithContext(ctx)
 
+	runtimeCfg, err := loadSettings(ctx, cfg.ExecutionAuthFile)
+	if err != nil {
+		logger.Error("failed to configure Manager", slog.Any("error", err))
+		exitCode = 1
+
+		return
+	}
+
 	tp, shutdown, err := initTracerProvider(ctx, cfg, logger)
 	if err != nil {
 		exitCode = 1
@@ -129,15 +142,7 @@ func main() {
 		return
 	}
 
-	storageCfg := storage.Config{}
-	if err := env.Parse(&storageCfg); err != nil {
-		logger.Error("failed to load storage configuration", slog.String("error", err.Error()))
-		exitCode = 1
-
-		return
-	}
-
-	repos, err := storage.NewRepositoriesContext(ctx, storageCfg)
+	repos, err := storage.NewRepositoriesContext(ctx, runtimeCfg.storage)
 	if err != nil {
 		logger.Error("failed to initialize storage", slog.String("error", err.Error()))
 		exitCode = 1
@@ -203,15 +208,13 @@ func main() {
 		return cronScheduler.Start(ctx)
 	})
 
-	httpServerConfig := pkgserver.Config{Port: defHTTPPort}
-	if err := env.ParseWithOptions(&httpServerConfig, env.Options{Prefix: envPrefixHTTP}); err != nil {
-		logger.Error(fmt.Sprintf("failed to load %s HTTP server configuration : %s", svcName, err.Error()))
-		exitCode = 1
-
-		return
+	var handler http.Handler
+	if runtimeCfg.storage.DurableExecution {
+		handler = api.MakePrivateHandler(svc, logger, cfg.EntityID, cfg.TenantID, runtimeCfg.authority)
+	} else {
+		handler = api.MakeHandler(svc, logger, cfg.EntityID)
 	}
-
-	hs := pkgserver.NewServer(ctx, stop, svcName, httpServerConfig, api.MakeHandler(svc, logger, cfg.EntityID), logger)
+	hs := pkgserver.NewServer(ctx, stop, svcName, runtimeCfg.server, handler, logger)
 
 	g.Go(func() error {
 		return hs.Start()
@@ -286,4 +289,46 @@ func initTracerProvider(ctx context.Context, cfg config, logger *slog.Logger) (t
 			}
 		}, nil
 	}
+}
+
+type settings struct {
+	storage   storage.Config
+	server    pkgserver.Config
+	authority *authz.Authority
+}
+
+func loadSettings(ctx context.Context, file string) (settings, error) {
+	s := settings{server: pkgserver.Config{Port: defHTTPPort}}
+	if err := env.Parse(&s.storage); err != nil {
+		return settings{}, fmt.Errorf("storage configuration: %w", err)
+	}
+	if err := env.ParseWithOptions(&s.server, env.Options{Prefix: envPrefixHTTP}); err != nil {
+		return settings{}, fmt.Errorf("HTTP configuration: %w", err)
+	}
+	if s.storage.DurableExecution {
+		// Authorization decisions are recorded even at a higher operational log level.
+		audit := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+		authority, err := executionAuthority(ctx, &s.server, file, audit)
+		if err != nil {
+			return settings{}, fmt.Errorf("durable execution requires private HTTP and a valid MANAGER_EXECUTION_AUTH_FILE: %w", err)
+		}
+		s.authority = authority
+	}
+
+	return s, nil
+}
+
+// Validate before connecting to the broker, opening storage or starting work.
+// Loopback may use local HTTP. A private network listener requires TLS.
+func executionAuthority(ctx context.Context, server *pkgserver.Config, file string, logger *slog.Logger) (*authz.Authority, error) {
+	if server.Host == "localhost" {
+		server.Host = "127.0.0.1"
+	}
+	ip, err := netip.ParseAddr(server.Host)
+	local := ip.IsLoopback()
+	if !local && (err != nil || !ip.IsPrivate() || server.CertFile == "" || server.KeyFile == "") {
+		return nil, errors.New("bind Manager administration to loopback or a private IP with TLS")
+	}
+
+	return authz.Load(ctx, file, logger)
 }

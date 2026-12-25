@@ -1,0 +1,29 @@
+# Copyright (c) Abstract Machines
+# SPDX-License-Identifier: Apache-2.0
+
+# Overlay for compose.propeller.yaml. Keep the control stack separate from
+# the application Atom, application FluxMQ and execution PostgreSQL instance.
+services:
+  manager:
+    networks:
+      propeller-base-net:
+        ipv4_address: ${MANAGER_PRIVATE_IP:-172.30.0.202}
+    environment:
+      MANAGER_DURABLE_EXECUTION: "true"
+      MANAGER_STORAGE_TYPE: postgres
+      MANAGER_POSTGRES_HOST: ${MANAGER_POSTGRES_HOST:?set the execution database host}
+      MANAGER_POSTGRES_PASS: ${MANAGER_POSTGRES_PASS:?set the execution database password}
+      MANAGER_HTTP_HOST: ${MANAGER_PRIVATE_IP:-172.30.0.202}
+      MANAGER_HTTP_SERVER_CERT: /run/authority/server.crt
+      MANAGER_HTTP_SERVER_KEY: /run/authority/server.key
+      MANAGER_EXECUTION_AUTH_FILE: /run/authority/policy.json
+    # The distroless image has no wget. Probe HTTPS /health externally.
+    healthcheck:
+      disable: true
+    volumes:
+      - type: bind
+        source: ${MANAGER_AUTH_DIR:?mount the private execution policy and credentials}
+        target: /run/authority
+        read_only: true
+        bind:
+          create_host_path: false
