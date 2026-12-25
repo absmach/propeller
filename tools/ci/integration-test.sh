@@ -334,8 +334,8 @@ invoke_evaluate() {
     read -r status elapsed <<<"$stats"
     info "$phase: HTTP $status in ${elapsed}s"
 
-    # Slurp to require exactly one document. Never print response data or
-    # parser diagnostics, even for invalid JSON.
+    # Reject duplicate keys and trailing bytes before inspecting the values.
+    "$latent_dir/valid-json" <"$reply" || fail "$phase: malformed JSON reply"
     if [ "$expected" = invalid ]; then
         # The current API maps Proplet execution errors to HTTP 500. A broker
         # timeout or a generic server error must not pass as input rejection.
@@ -398,6 +398,7 @@ test_latent_invocation() {
     local worker before after
     log "Example: evaluate (latent component, in-process Wasmtime)"
     latent_dir="$(mktemp -d)"
+    go build -mod=readonly -o "$latent_dir/valid-json" ./tools/ci/valid-json
     go run -mod=readonly ./tools/ci/evaluate >"$latent_dir/evaluate.wasm"
     worker="$(json -f "${MANAGER_URL}/proplets" |
         jq -er '[.proplets[] | select(.alive == true)] | select(length == 1) | .[0].id')" ||

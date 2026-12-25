@@ -12,6 +12,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/integration-test.sh"
 latent_id=fixture
 latent_dir="$(mktemp -d)"
 trap 'rm -rf -- "$latent_dir"' EXIT
+go build -mod=readonly -o "$latent_dir/valid-json" ./tools/ci/valid-json
 MANAGER_URL=http://manager.invalid
 http_code=200
 curl_exit=0
@@ -21,6 +22,9 @@ curl() {
     [[ "$*" == *'--max-time 15 '* && "$*" == *'-X POST http://manager.invalid/tasks/fixture/invoke '* ]] || return 1
     [[ "$*" == *"-d {\"inputs\":[\"${reading}\",\"90.0\"]}" ]] || return 1
     printf '%s' "$body" >"$latent_dir/reply"
+    if [ "${trailing_nul:-0}" = 1 ]; then
+        printf '\0' >>"$latent_dir/reply"
+    fi
     printf '%s 0.005' "$http_code"
     return "$curl_exit"
 }
@@ -57,6 +61,10 @@ body='sensitive {"invoked":true,"results":"false"}'
 reject_reply false 0
 body='{} {"invoked":true,"results":"false"}'
 reject_reply false 0
+body='{"invoked":true,"results":"sensitive","results":"false"}'
+reject_reply false 0
+body='{"invoked":true,"results":"false"}'
+trailing_nul=1 reject_reply false 0
 body='{"invoked":true,"results":"sensitive"}'
 reject_reply false 0
 http_code=500
@@ -66,6 +74,8 @@ body='{"error":"invocation timed out"}'
 reject_reply invalid 0
 body="{\"error\":\"$wave_error sensitive\"}"
 invoke_evaluate bad-input invalid invalid
+body="{\"error\":\"sensitive\",\"error\":\"$wave_error sensitive\"}"
+reject_reply invalid 0
 curl_exit=28
 reject_reply invalid 1
 
