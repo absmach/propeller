@@ -97,33 +97,13 @@ func (s *Session) EnsureTenant(ctx context.Context, id, name string, create bool
 }
 
 func (s *Session) EnsureService(ctx context.Context, tenant, id, name, external string, create bool) error {
-	var entities page
-	vars := fields{"id": id, "tid": tenant}
-	if err := s.gql(ctx, "entities", `query($tid:ID!,$id:String!){
-		entities(tenantId:$tid,id:$id,kind:service){items{id kind name status tenantId externalId}}
-	}`, vars, &entities); err != nil {
-		return err
-	}
-	if entities.Items == nil {
-		return errors.New("missing service list")
-	}
-	if len(entities.Items) == 0 && create {
-		var entity record
-		vars["name"] = name
-		vars["external"] = external
-		if err := s.gql(ctx, "createEntity", `mutation($tid:ID!,$id:ID!,$name:String!,$external:String!){
-			createEntity(input:{id:$id,kind:service,name:$name,tenantId:$tid,externalId:$external}){id kind name status tenantId externalId}
-		}`, vars, &entity); err != nil {
-			return err
-		}
-		entities.Items = []record{entity}
-	}
-	want := record{ID: id, TenantID: tenant, Kind: "service", Status: active, Name: name, ExternalID: external}
-	if len(entities.Items) != 1 || entities.Items[0] != want {
-		return errors.New("service account missing, inactive or mismatched")
-	}
+	return s.checkService(ctx, tenant, id, name, external, create, false)
+}
 
-	return nil
+// VerifyRetiringService allows cleanup after an operator disables the account.
+// It never creates or reactivates a service.
+func (s *Session) VerifyRetiringService(ctx context.Context, tenant, id, name, external string) error {
+	return s.checkService(ctx, tenant, id, name, external, false, true)
 }
 
 func (s *Session) EnsureChannel(ctx context.Context, tenant, deployment, name, expectedID string) (string, error) {
@@ -192,6 +172,17 @@ func (s *Session) SetParticipant(ctx context.Context, tenant, channel, entity st
 		}
 		if changed.ID != channel {
 			return errors.New("unexpected channel membership response")
+		}
+	}
+	// A disabled account may already be denied by policy even when
+	// the assignment still exists. Check the set itself on removal.
+	if member && !assigned {
+		present, err := s.participant(ctx, tenant, channel, entity)
+		if err != nil {
+			return err
+		}
+		if present {
+			return errors.New("channel membership removal unconfirmed")
 		}
 	}
 
@@ -280,6 +271,42 @@ func (s *Session) RevealSharedKey(ctx context.Context, entity, id string) (Share
 
 func (s *Session) Revoke(ctx context.Context, entity, id string) error {
 	return s.mutate(ctx, "revokeCredential", `mutation($id:ID!,$cid:ID!){revokeCredential(entityId:$id,credentialId:$cid)}`, fields{"id": entity, "cid": id})
+}
+
+func (s *Session) checkService(ctx context.Context, tenant, id, name, external string, create, retiring bool) error {
+	var entities page
+	vars := fields{"id": id, "tid": tenant}
+	if err := s.gql(ctx, "entities", `query($tid:ID!,$id:String!){
+		entities(tenantId:$tid,id:$id,kind:service){items{id kind name status tenantId externalId}}
+	}`, vars, &entities); err != nil {
+		return err
+	}
+	if entities.Items == nil {
+		return errors.New("missing service list")
+	}
+	if len(entities.Items) == 0 && create {
+		var entity record
+		vars["name"] = name
+		vars["external"] = external
+		if err := s.gql(ctx, "createEntity", `mutation($tid:ID!,$id:ID!,$name:String!,$external:String!){
+			createEntity(input:{id:$id,kind:service,name:$name,tenantId:$tid,externalId:$external}){id kind name status tenantId externalId}
+		}`, vars, &entity); err != nil {
+			return err
+		}
+		entities.Items = []record{entity}
+	}
+	want := record{ID: id, TenantID: tenant, Kind: "service", Status: active, Name: name, ExternalID: external}
+	if retiring && len(entities.Items) == 1 {
+		switch status := entities.Items[0].Status; status {
+		case "inactive", "suspended":
+			want.Status = status
+		}
+	}
+	if len(entities.Items) != 1 || entities.Items[0] != want {
+		return errors.New("service account missing, inactive or mismatched")
+	}
+
+	return nil
 }
 
 // Membership and permission are separate. A removed tenant role can hide a

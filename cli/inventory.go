@@ -132,7 +132,11 @@ func (d *inventory) save(path string) error {
 func (d *inventory) syncComponent(ctx context.Context, s *atomsdk.Session, file string, c *component, retry bool) error {
 	path := filepath.Join(file+".d", c.Label+".toml")
 	external := "propeller/" + d.Deployment + "/" + c.Label
-	if err := s.EnsureService(ctx, d.TenantID, c.EntityID, c.Name, external, c.Phase == pending); err != nil {
+	if c.Phase == revoke || c.Phase == revoked {
+		if err := s.VerifyRetiringService(ctx, d.TenantID, c.EntityID, c.Name, external); err != nil {
+			return err
+		}
+	} else if err := s.EnsureService(ctx, d.TenantID, c.EntityID, c.Name, external, c.Phase == pending); err != nil {
 		return err
 	}
 	err := d.reconcileCredential(ctx, s, file, path, c, retry)

@@ -149,6 +149,11 @@ progress without restoring access. Let outstanding requests settle first.
 The CLI removes the channel assignment and retires the recorded key plus
 any single replacement matching the journaled fingerprint. Unrelated or
 ambiguous keys require operator reconciliation before revocation completes.
+You can retire a disabled or suspended service without reactivating it.
+If Atom refuses to reveal a replacement key after an interrupted rotation,
+inspect and revoke the remaining key in Atom, then repeat `revoke`.
+Retirement verifies the identity, removal of the assignment, denial of both
+broker operations and absence of active shared keys.
 Revocation removes the credential, channel assignment and runtime file.
 Terminate existing connections and clear persistent sessions at the broker
 before relying on a cutoff. The authentication check happens on CONNECT.

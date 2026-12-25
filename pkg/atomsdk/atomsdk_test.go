@@ -42,6 +42,38 @@ func TestRedactedFailures(t *testing.T) {
 	}
 }
 
+func TestServiceRetirement(t *testing.T) {
+	t.Parallel()
+	for _, status := range []string{"active", "inactive", "suspended", "deleted", "unknown", ""} {
+		t.Run(status, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/auth/login" {
+					fmt.Fprint(w, `{"token":"operator"}`)
+
+					return
+				}
+				var q struct{ Query string }
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&q))
+				assert.Contains(t, q.Query, "entities(")
+				fmt.Fprintf(w, `{"data":{"entities":{"items":[{"id":"e","kind":"service","tenantId":"t","name":"worker","externalId":"ref","status":%q}]}}}`, status)
+			}))
+			defer server.Close()
+			ctx := t.Context()
+			s, err := atomsdk.New(atomsdk.Config{AtomURL: server.URL}).Login(ctx, "operator", "test")
+			require.NoError(t, err)
+			for _, create := range []bool{false, true} {
+				err = s.EnsureService(ctx, "t", "e", "worker", "ref", create)
+				require.Equal(t, status == "active", err == nil)
+			}
+			err = s.VerifyRetiringService(ctx, "t", "e", "worker", "ref")
+			require.Equal(t, status == "active" || status == "inactive" || status == "suspended", err == nil)
+			require.Error(t, s.VerifyRetiringService(ctx, "other", "e", "worker", "ref"))
+			require.Error(t, s.VerifyRetiringService(ctx, "t", "e", "worker", "other"))
+		})
+	}
+}
+
 func TestAtomContracts(t *testing.T) {
 	t.Parallel()
 	tenant, entity, channel, credential := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
@@ -191,7 +223,7 @@ func (tc participantCase) participants(t *testing.T, tenant, channel, member str
 				fmt.Fprintf(w, `{"data":{"appListMembers":{"items":[{"id":%q}],"next":%q}}}`, cursor, cursor)
 			case in["after"] != cursor:
 				t.Error("wrong cursor")
-			case tc.present:
+			case tc.present && writes.Load() == 0:
 				fmt.Fprintf(w, `{"data":{"appListMembers":{"items":[{"id":%q}],"next":null}}}`, member)
 			default:
 				fmt.Fprint(w, `{"data":{"appListMembers":{"items":[],"next":null}}}`)

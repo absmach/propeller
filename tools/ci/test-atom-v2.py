@@ -295,6 +295,42 @@ def test(work, http, mqtt, secret, db):
     assert count("propeller_channel_participants") == 3
     print("PASS interrupted rotation can retire without regranting access or blocking additions")
 
+    disable = "mutation($id:ID!){disableEntity(id:$id){id status}}"
+    for number in [6, 7]:
+        label = f"proplet-{number}"
+        provision("add-proplets", "--total", str(number))
+        original = credentials(label)
+        worker = original["entity_id"]
+        checkpoint = inventory.read_text()
+        slot = tomllib.loads(checkpoint)["components"][-1]
+        if number == 7:
+            replacement = secrets.token_urlsafe(32)
+            issued = post("/graphql", {"query": create, "variables": {"id": worker, "key": replacement}}, token)
+            replacement_id = issued["data"]["createSharedKey"]["credentialId"]
+            checkpoint = interrupted(checkpoint, "rotate", replacement)
+            inventory.write_text(checkpoint)
+        result = post("/graphql", {"query": disable, "variables": {"id": worker}}, token)
+        assert result["data"]["disableEntity"] == {"id": worker, "status": "inactive"}
+        provision("rotate", label, refused=True)
+        assert credentials(label) == original
+        inventory.write_text(checkpoint.replace(slot["name"], "wrong-account"))
+        provision("revoke", label, refused=True)
+        assert credentials(label) == original and count("propeller_channel_participants") == 4
+        inventory.write_text(checkpoint)
+        if number == 7:
+            # Atom will not reveal a disabled service's unconfirmed replacement.
+            provision("revoke", label, refused=True)
+            assert count("propeller_channel_participants") == 3
+            remove_extra(replacement_id)
+        provision("revoke", label)
+        assert tomllib.loads(inventory.read_text())["components"][-1]["phase"] == "revoked"
+        assert not (directory / f"{label}.toml").exists()
+        assert count("propeller_channel_participants") == 3
+    provision("add-proplets", "--total", "8")
+    provision()
+    check(work, mqtt, credentials("proplet-8"))
+    print("PASS disabled services retire after verified cleanup and allow replacements")
+
     record = {"tenant_id": state["tenant_id"], "model": "PropellerChannel", "id": state["channel_id"]}
     delete = "mutation($i:JSON!){appDelete(input:$i)}"
     assert post("/graphql", {"query": delete, "variables": {"i": record}}, token)["data"]["appDelete"]
