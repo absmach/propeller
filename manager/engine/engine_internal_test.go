@@ -30,6 +30,8 @@ func TestConflictingRoutes(t *testing.T) {
 	require.True(t, conflictingRoutes(a, b), "same live route from a mirror")
 	b.Subtopic = "pressure"
 	require.False(t, conflictingRoutes(a, b))
+	b.Group = a.Group
+	require.True(t, conflictingRoutes(a, b), "same position key across distinct queues and subtopics")
 }
 
 func TestStreamError(t *testing.T) {

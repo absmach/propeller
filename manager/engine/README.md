@@ -58,7 +58,9 @@ For shadow comparison use an independent read-only consumer with its own
 position. Manager rejects shadow routes in the live deployment file.
 Configure one live reader per tenant, binding, channel and subtopic. Separate
 routes on a shared queue need distinct groups and the same stream ID. Keep
-that ID consistent across broker aliases and Manager replicas.
+that ID consistent across broker aliases and Manager replicas. Within a
+tenant, binding and channel, give each subtopic a distinct group even when
+the subtopics use different queues.
 
 4. Set `MANAGER_EXECUTION_FILE` to the file inside the Manager container.
    With the [Compose overlay](../../docker/compose.execution.yaml), a file

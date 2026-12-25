@@ -276,7 +276,11 @@ func conflictingRoutes(a, b streamsource.Config) bool {
 		return true
 	}
 
-	return a.Tenant == b.Tenant && a.Binding == b.Binding && a.Channel == b.Channel && a.Subtopic == b.Subtopic
+	// The position primary key in migration 005 includes the group, but
+	// excludes the queue and subtopic. Also reject mirrored live routes.
+	sameChannel := a.Tenant == b.Tenant && a.Binding == b.Binding && a.Channel == b.Channel
+
+	return sameChannel && (a.Group == b.Group || a.Subtopic == b.Subtopic)
 }
 
 func (e *Engine) addStreams(files, tenants []string) error {
