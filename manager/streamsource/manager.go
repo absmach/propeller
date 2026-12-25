@@ -262,7 +262,7 @@ func classify(err error) error {
 	case errors.Is(err, ErrGap), errors.Is(err, ErrPosition), errors.Is(err, ErrFanOut),
 		errors.Is(err, errChanged), errors.Is(err, ErrBackpressure), errors.Is(err, execution.ErrReceiptConflict):
 		return err
-	case errors.Is(err, authz.ErrUnavailable), errors.Is(err, execution.ErrUnapproved), errors.Is(err, authz.ErrUnauthorized):
+	case errors.Is(err, ErrAuthority), errors.Is(err, authz.ErrUnavailable), errors.Is(err, execution.ErrUnapproved), errors.Is(err, authz.ErrUnauthorized):
 		return ErrAuthority
 	default:
 		return ErrStorage

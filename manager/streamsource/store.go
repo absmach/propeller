@@ -60,7 +60,7 @@ func (e *event) fence(ctx context.Context, tx *sql.Tx) error {
 		}
 	}
 	if v.refresh != e.index.refresh {
-		return e.checkRenewals(ctx, tx)
+		return e.checkRenewals(ctx, tx, v)
 	}
 
 	return nil
@@ -76,12 +76,12 @@ func (e *event) checkHolds(ctx context.Context, tx *sql.Tx, v version) error {
 	var current, waiting bool
 	err := tx.QueryRowContext(ctx, `SELECT COALESCE(epoch,0)=$4 AND COALESCE(refresh,0)=$5,
         EXISTS(SELECT 1 `+activeRoute+`
-        AND t.atom_until <= statement_timestamp() AND EXISTS (
+        AND t.atom_until <= $6::timestamptz AND EXISTS (
             SELECT FROM execution_atom_bindings b
             WHERE b.tenant=t.tenant AND b.trigger_id=t.trigger_id
             AND b.failure IN ('','unavailable','changed','not_ready')
         )) FROM (SELECT $1::text AS tenant) AS route LEFT JOIN execution_stream_epochs USING(tenant)`,
-		e.input.Tenant, src.Binding, src.Channel, v.epoch, v.refresh).Scan(&current, &waiting)
+		e.input.Tenant, src.Binding, src.Channel, v.epoch, v.refresh, v.now).Scan(&current, &waiting)
 	if err != nil {
 		return err
 	}
@@ -99,7 +99,7 @@ func (e *event) checkHolds(ctx context.Context, tx *sql.Tx, v version) error {
 // that interval may have skipped the rule or loaded an index without it.
 // Recheck the route only on refresh. An extension of a still-eligible
 // rule or a renewal on a different route does not require reauthorization.
-func (e *event) checkRenewals(ctx context.Context, tx *sql.Tx) error {
+func (e *event) checkRenewals(ctx context.Context, tx *sql.Tx, v version) error {
 	seen := make([]string, 0, len(e.index.entries))
 	for i := range e.index.entries {
 		item := &e.index.entries[i]
@@ -107,14 +107,20 @@ func (e *event) checkRenewals(ctx context.Context, tx *sql.Tx) error {
 			seen = append(seen, item.Trigger.TriggerID)
 		}
 	}
-	var added bool
+	// Use the same eligibility instant as the hold check. A subsequent
+	// refresh or invalidation must not hide a newly eligible rule.
+	var changed bool
 	src := e.input.Source
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 `+eligibleRoute+`
-        AND NOT (t.trigger_id=ANY($4::text[])))`, e.input.Tenant, src.Binding, src.Channel, seen).Scan(&added)
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(epoch,0)<>$5 OR COALESCE(refresh,0)<>$6 OR
+        EXISTS(SELECT 1 `+activeRoute+`
+        AND COALESCE((to_jsonb(t)->>'atom_until')::timestamptz > $7::timestamptz, true)
+        AND NOT (t.trigger_id=ANY($4::text[])))
+        FROM (SELECT $1::text AS tenant) AS route LEFT JOIN execution_stream_epochs USING(tenant)`,
+		e.input.Tenant, src.Binding, src.Channel, seen, v.epoch, v.refresh, v.now).Scan(&changed)
 	if err != nil {
 		return err
 	}
-	if added {
+	if changed {
 		return errChanged
 	}
 

@@ -2,12 +2,14 @@ package streamsource
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/absmach/propeller/pkg/execution"
+	"github.com/absmach/propeller/pkg/execution/authz"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -227,22 +229,37 @@ func TestTransientRuleHoldsCursor(t *testing.T) {
 	require.EqualValues(t, 2, m.Status().NextOffset)
 }
 
-// Interleave one renewal on another connection at the statement boundary.
+// Interleave one change on another connection at the statement boundary.
 // Neither the live nor shadow cursor may advance on the stale selection.
-type renewOnHoldCheck struct {
-	renew func()
+type routeChange struct {
+	statement string
+	apply     func()
 }
 
-func (r *renewOnHoldCheck) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
-	if r.renew != nil && strings.Contains(q.SQL, "SELECT FROM execution_atom_bindings b") {
-		r.renew()
-		r.renew = nil
+func (r *routeChange) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if r.apply != nil && strings.Contains(q.SQL, r.statement) {
+		r.apply()
+		r.apply = nil
 	}
 
 	return ctx
 }
 
-func (*renewOnHoldCheck) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+func (*routeChange) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func tracedReader(t *testing.T, c Config, db *sql.DB, change *routeChange) *Manager {
+	t.Helper()
+	cfg, err := pgx.ParseConfig(os.Getenv("PROPELLER_EXECUTION_TEST_DSN"))
+	require.NoError(t, err)
+	var schema string
+	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT current_schema()").Scan(&schema))
+	cfg.RuntimeParams["search_path"] = schema
+	cfg.Tracer = change
+	pool := stdlib.OpenDB(*cfg)
+	t.Cleanup(func() { require.NoError(t, pool.Close()) })
+
+	return reader(t, c, pool, &gate{})
+}
 
 func TestRenewalDuringHoldCheck(t *testing.T) {
 	t.Parallel()
@@ -278,22 +295,14 @@ func TestRenewalDuringHoldCheck(t *testing.T) {
 			_, err = db.ExecContext(ctx, "UPDATE execution_triggers SET atom_until='-infinity' WHERE trigger_id='reading'")
 			require.NoError(t, err)
 
-			cfg, err := pgx.ParseConfig(os.Getenv("PROPELLER_EXECUTION_TEST_DSN"))
-			require.NoError(t, err)
-			var schema string
-			require.NoError(t, db.QueryRowContext(ctx, "SELECT current_schema()").Scan(&schema))
-			cfg.RuntimeParams["search_path"] = schema
-			tracer := &renewOnHoldCheck{renew: func() {
+			tracer := &routeChange{statement: "SELECT FROM execution_atom_bindings b", apply: func() {
 				_, err := db.ExecContext(ctx, `UPDATE execution_atom_bindings SET failure='';
 					UPDATE execution_triggers SET atom_until=now()+interval '1 minute' WHERE trigger_id='reading'`)
 				require.NoError(t, err)
 			}}
-			cfg.Tracer = tracer
-			pool := stdlib.OpenDB(*cfg)
-			defer pool.Close()
-			m := reader(t, c, pool, &gate{})
+			m := tracedReader(t, c, db, tracer)
 			require.NoError(t, m.process(ctx, delivery(c, 0)))
-			require.Nil(t, tracer.renew)
+			require.Nil(t, tracer.apply)
 			require.Len(t, (<-m.Decisions()).Matches, want)
 			require.NoError(t, m.process(ctx, delivery(c, 0)))
 			require.EqualValues(t, 1, m.Status().NextOffset)
@@ -302,6 +311,44 @@ func TestRenewalDuringHoldCheck(t *testing.T) {
 				want = 0
 			}
 			require.EqualValues(t, want, query(t, db, "SELECT count(*) FROM execution_runs"))
+		})
+	}
+}
+
+type revokeAfterBatch struct{ gate }
+
+func (g *revokeAfterBatch) AuthorizeService(ctx context.Context, op authz.Operation, tenant, binding string) (authz.Access, error) {
+	if g.batches > 0 {
+		g.serviceErr = authz.ErrUnauthorized
+	}
+
+	return g.gate.AuthorizeService(ctx, op, tenant, binding)
+}
+
+func TestRevocationDuringSourceHold(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{Live, Shadow} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			db, c := database(t), config()
+			c.Mode = mode
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			publish(t, db, fixture(t, c), 0)
+			_, err := db.ExecContext(ctx, `INSERT INTO execution_atom_bindings
+				(tenant,trigger_id,binding,model,key_field,failure)
+				VALUES ($1,'reading','settings','Rule','name','not_ready')`, c.Tenant)
+			require.NoError(t, err)
+			_, err = db.ExecContext(ctx, "UPDATE execution_triggers SET atom_until='-infinity'")
+			require.NoError(t, err)
+			m := reader(t, c, db, &gate{})
+			m.authority = &revokeAfterBatch{}
+			messages := make(chan amqp.Delivery, 1)
+			messages <- delivery(c, 0)
+			close(messages)
+			require.ErrorIs(t, m.consume(ctx, messages), ErrAuthority)
+			require.Zero(t, m.Status().NextOffset)
+			require.Zero(t, query(t, db, "SELECT count(*) FROM execution_receipts"))
 		})
 	}
 }
@@ -359,11 +406,35 @@ func TestLeaseExpiryFence(t *testing.T) {
 
 func TestRenewalBecomesVisibleAfterSelection(t *testing.T) {
 	t.Parallel()
+	t.Run("renewed", func(t *testing.T) {
+		t.Parallel()
+		checkRenewal(t, false)
+	})
+	t.Run("held again during renewal check", func(t *testing.T) {
+		t.Parallel()
+		checkRenewal(t, true)
+	})
+}
+
+func checkRenewal(t *testing.T, rehold bool) {
+	t.Helper()
 	ctx, db, c := t.Context(), database(t), config()
 	_, err := db.ExecContext(ctx, "ALTER TABLE execution_triggers ADD COLUMN IF NOT EXISTS atom_until TIMESTAMPTZ")
 	require.NoError(t, err)
 	publish(t, db, fixture(t, c), 0)
-	m := reader(t, c, db, &gate{})
+	change := &routeChange{statement: "AND NOT (t.trigger_id=ANY"}
+	if rehold {
+		_, err = db.ExecContext(ctx, `INSERT INTO execution_atom_bindings
+			(tenant,trigger_id,binding,model,key_field,failure)
+			VALUES ($1,'reading','settings','Rule','name','')`, c.Tenant)
+		require.NoError(t, err)
+		change.apply = func() {
+			_, err := db.ExecContext(ctx, `UPDATE execution_atom_bindings SET failure='not_ready';
+				UPDATE execution_triggers SET atom_until='-infinity'`)
+			require.NoError(t, err)
+		}
+	}
+	m := tracedReader(t, c, db, change)
 	_, err = db.ExecContext(ctx, "UPDATE execution_triggers SET atom_until=clock_timestamp()+interval '500 milliseconds'")
 	require.NoError(t, err)
 	// Hold an uncommitted renewal past the visible lease deadline. Its
@@ -382,6 +453,12 @@ func TestRenewalBecomesVisibleAfterSelection(t *testing.T) {
 	_, _, err = m.commit(ctx, &pending)
 	require.ErrorIs(t, err, errChanged)
 	require.Zero(t, query(t, db, "SELECT count(*) FROM execution_receipts"))
+	require.Nil(t, change.apply)
+	if rehold {
+		_, err = db.ExecContext(ctx, `UPDATE execution_atom_bindings SET failure='';
+			UPDATE execution_triggers SET atom_until=now()+interval '1 minute'`)
+		require.NoError(t, err)
+	}
 	require.NoError(t, m.process(ctx, delivery(c, 0)))
 	require.EqualValues(t, 1, query(t, db, "SELECT count(*) FROM execution_runs"))
 }
