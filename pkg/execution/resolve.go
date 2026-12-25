@@ -4,6 +4,8 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 )
 
@@ -23,15 +25,23 @@ func (s Snapshot) Resolve(tenant string, source Source, event map[string]jsontex
 	if tenant != s.Trigger.Tenant || source != s.Trigger.Source {
 		return nil, false, nil
 	}
-	for path, expected := range s.Trigger.Filter {
+	// Invalid present scalars take precedence over a non-match elsewhere.
+	// Visit paths in order so even the first validation error is stable.
+	matched := true
+	for _, path := range slices.Sorted(maps.Keys(s.Trigger.Filter)) {
+		expected := s.Trigger.Filter[path]
 		raw, ok := event[strings.TrimPrefix(path, "event.")]
 		if !ok {
-			return nil, false, nil
+			matched = false
+
+			continue
 		}
 		// Validation established the approved scalar type of the constant.
 		typ := scalarTypes[expected.Kind()]
 		if scalarTypes[raw.Kind()] != typ {
-			return nil, false, nil
+			matched = false
+
+			continue
 		}
 		want, err := scalar(expected, typ)
 		if err != nil {
@@ -42,8 +52,11 @@ func (s Snapshot) Resolve(tenant string, source Source, event map[string]jsontex
 			return nil, false, err
 		}
 		if got != want {
-			return nil, false, nil
+			matched = false
 		}
+	}
+	if !matched {
+		return nil, false, nil
 	}
 	args, err := s.arguments(event, false)
 

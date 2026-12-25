@@ -191,3 +191,17 @@ func TestStrictSnapshotDecoder(t *testing.T) {
 		require.ErrorIs(t, err, execution.ErrInvalid)
 	}
 }
+
+func TestResolveInvalidFilterPrecedesNonMatch(t *testing.T) {
+	t.Parallel()
+	s := example(t)
+	s.Trigger.Filter["event.temperature"] = jsontext.Value("97")
+	require.NoError(t, s.Validate(approval(s)))
+	event := map[string]jsontext.Value{"unit": jsontext.Value(`"private\u0000"`)}
+	for range 100 {
+		_, matched, err := s.Resolve(s.Trigger.Tenant, s.Trigger.Source, event)
+		require.ErrorIs(t, err, execution.ErrInvalid)
+		require.False(t, matched)
+		require.NotContains(t, err.Error(), "private")
+	}
+}

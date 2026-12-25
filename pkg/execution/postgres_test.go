@@ -19,7 +19,7 @@ import (
 )
 
 // Each test gets a new empty schema. No writes to the caller's search path.
-func database(t *testing.T) *sql.DB {
+func emptySchema(t *testing.T) *sql.DB {
 	t.Helper()
 	dsn := os.Getenv("PROPELLER_EXECUTION_TEST_DSN")
 	if dsn == "" {
@@ -39,6 +39,13 @@ func database(t *testing.T) *sql.DB {
 		_, err := db.ExecContext(ctx, "DROP SCHEMA "+schema+" CASCADE")
 		require.NoError(t, err)
 	})
+
+	return db
+}
+
+func database(t *testing.T) *sql.DB {
+	t.Helper()
+	db := emptySchema(t)
 	require.NoError(t, execution.Migrate(t.Context(), db))
 	require.NoError(t, execution.Migrate(t.Context(), db))
 
