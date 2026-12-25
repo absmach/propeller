@@ -1,0 +1,31 @@
+// Only grant switches change in place. Definitions, requests and evidence append.
+entity Rights in [Tenant] {
+  tenant: Tenant, @revision version: Long, dataAllowed: Bool, mailAllowed: Bool, downloadAllowed: Bool
+};
+entity ReportDefinition in [Tenant] {
+  tenant: Tenant, @unique edition: String, owner: Human, recipient: Human, rights: Rights,
+  principal: ServiceAccount, component: String
+};
+action "requestReport", "readData", "download", "deliver", "receive", "scheduleReport" appliesTo {
+  principal: [Human, ServiceAccount], resource: [ReportDefinition]
+};
+entity ReportRequest in [Tenant] {
+  tenant: Tenant, @revision version: Long, @unique requestKey: String, creator: Human, definition: ReportDefinition,
+  windowStart: String, windowEnd: String, state: String
+};
+// Separate namespace for occurrences so a browser cannot claim their keys.
+entity ScheduledRequest in [Tenant] {
+  tenant: Tenant, @unique requestKey: String, creator: Human, definition: ReportDefinition,
+  windowStart: String, windowEnd: String
+};
+entity Reading in [Tenant] {
+  tenant: Tenant, definition: ReportDefinition, period: String, measured: Long, arrived: Long, energy: Long
+};
+entity Progress in [Tenant] {
+  tenant: Tenant, @unique step: String, requestKey: String, definition: ReportDefinition,
+  actor: Human, principal: ServiceAccount, message: String, generation: Long
+};
+entity ReportFile in [Tenant] {
+  tenant: Tenant, @unique businessKey: String, requestKey: String, definition: ReportDefinition,
+  reference: String, mediaType: String, size: Long, digest: String
+};
