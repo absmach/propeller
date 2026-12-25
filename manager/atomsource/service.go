@@ -70,7 +70,7 @@ func (s *Service) handle(ctx context.Context, d amqp.Delivery) error {
 			// The pending row is independently recoverable, including after a
 			// pause or denial. Do not let a bad command poison the shared queue.
 			if errors.Is(err, execution.ErrInvalid) || errors.Is(err, execution.ErrInactive) || errors.Is(err, execution.ErrNotFound) ||
-				errors.Is(err, execution.ErrUnapproved) || errors.Is(err, authz.ErrUnauthorized) || errors.Is(err, errHidden) {
+				errors.Is(err, execution.ErrUnapproved) || errors.Is(err, authz.ErrUnauthorized) || errors.Is(err, errHidden) || errors.Is(err, errOversized) {
 				s.log.WarnContext(ctx, "Atom command refused", "reason", reason(err))
 				err = nil
 			}

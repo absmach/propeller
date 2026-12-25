@@ -414,6 +414,36 @@ func assertInactive(t *testing.T, db *sql.DB, r execution.Registry, key executio
 	require.ErrorIs(t, err, execution.ErrInactive)
 }
 
+func TestActiveRechecksSourceAfterVersionRead(t *testing.T) {
+	t.Parallel()
+	ctx, db, s := t.Context(), database(t), example(t)
+	key := s.Trigger.Key
+	r := registry(t, db, catalog{key: approval(s)}, ready)
+	publish(t, r, 0, s)
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	var pid int
+	require.NoError(t, tx.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid))
+	_, err = tx.ExecContext(ctx, "LOCK TABLE execution_trigger_versions IN ACCESS EXCLUSIVE MODE")
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Active(ctx, key)
+		done <- err
+	}()
+	require.Eventually(t, func() bool {
+		var waiting bool
+		err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))", pid).Scan(&waiting)
+
+		return err == nil && waiting
+	}, 3*time.Second, 10*time.Millisecond)
+	_, err = tx.ExecContext(ctx, "UPDATE execution_triggers SET atom_until='-infinity'")
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+	require.ErrorIs(t, <-done, execution.ErrInactive)
+}
+
 func TestPostgresZeroValuesAndSecretReferences(t *testing.T) {
 	t.Parallel()
 	db := database(t)

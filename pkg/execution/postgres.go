@@ -219,7 +219,25 @@ func active(ctx context.Context, q rowQueryer, key Key, lock string, missing err
 		return Snapshot{}, ErrInactive
 	}
 
-	return version(ctx, q, key, revision, false)
+	snap, err := version(ctx, q, key, revision, false)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	// Loading the immutable version can wait behind a migration. A lease
+	// can expire even under a shared lock. For non-locking reads a refresh
+	// can also disable or replace the binding during that wait.
+	var current bool
+	err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM execution_triggers
+		WHERE tenant=$1 AND trigger_id=$2 AND active_revision=$3 AND `+eligible+`)`,
+		key.Tenant, key.TriggerID, revision).Scan(&current)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if !current {
+		return Snapshot{}, ErrInactive
+	}
+
+	return snap, nil
 }
 
 func (r *PostgresRegistry) validate(ctx context.Context, key Key, s Snapshot) error {

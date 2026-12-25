@@ -19,6 +19,7 @@ import (
 	"github.com/absmach/propeller/pkg/execution"
 	"github.com/absmach/propeller/pkg/execution/authz"
 	"github.com/google/uuid"
+	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -165,6 +166,42 @@ func commandSource(t *testing.T, denied *atomic.Value, app http.HandlerFunc) (*S
 	require.NoError(t, err)
 
 	return svc, m
+}
+
+func TestOversizedCommandDoesNotBlockOtherNotifications(t *testing.T) {
+	t.Parallel()
+	ctx, large, actor := t.Context(), uuid.NewString(), uuid.NewString()
+	svc, m := commandSource(t, new(atomic.Value), func(w http.ResponseWriter, r *http.Request) {
+		var q struct{ ID string }
+		_ = json.NewDecoder(r.Body).Decode(&q)
+		row := object{"id": q.ID, "creator": actor, "request": q.ID, "state": "pending", "amount": 12}
+		if q.ID == large {
+			row["memo"] = strings.Repeat("x", 2<<20)
+		}
+		_ = json.NewEncoder(w).Encode(row)
+	})
+	svc.cfg.Mappings = []mapping{m}
+	for _, id := range []string{large, uuid.NewString()} {
+		ev := event{
+			ID: uuid.NewString(), Schema: 1, Source: "atom", Kind: "app_record", Target: id,
+			Tenant: m.Tenant, Actor: actor, Outcome: "allow", Name: created, At: time.Now(),
+		}
+		ev.Details.Model = m.Model
+		raw, err := json.Marshal(ev)
+		require.NoError(t, err)
+		d := amqp.Delivery{
+			Exchange: svc.cfg.Exchange, RoutingKey: svc.cfg.RoutingKey,
+			ContentType: "application/json", DeliveryMode: amqp.Persistent, Body: raw,
+		}
+		require.NoError(t, svc.handle(ctx, d))
+		require.NoError(t, svc.handle(ctx, d))
+	}
+	var events, commands int
+	require.NoError(t, svc.db.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM execution_atom_events),
+		(SELECT count(*) FROM execution_atom_commands)`).Scan(&events, &commands))
+	require.Equal(t, 2, events)
+	require.Equal(t, 1, commands)
 }
 
 func TestCommandRevokedDuringFinalRead(t *testing.T) {

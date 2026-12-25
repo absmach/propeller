@@ -141,7 +141,10 @@ exceeds 2 MiB, the source halves the requested row count without moving
 the cursor. It retains the smaller limit for the rest of the scan, with
 at most six extra requests at the maximum page size. If even one row
 exceeds the response limit, the scan reports `oversized` and retains its
-cursor. Reduce the record size before retrying. Size the scan below the
+cursor. Reduce the record size before retrying. An oversized command
+point read records the event as handled without accepting a run. Other
+notifications can continue while the pending record awaits correction.
+Size the scan below the
 lease duration and allow for credential introspection in Atom's admin
 rate limit. Delivery is acknowledged after durable progress.
 Redelivery between progress and the event marker repeats an idempotent
