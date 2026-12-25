@@ -13,6 +13,12 @@ import (
 	"github.com/absmach/propeller/pkg/execution/authz"
 )
 
+// After an allow decision, keep pool and lock waits short. A timed-out
+// transaction must restart at the source, with fresh reads and grants.
+const admissionTimeout = 2 * time.Second
+
+var errExpiredObservation = errors.New("atom observation expired")
+
 // State contains no record data. Status is a storage lookup, not an
 // authorization check. The operator API must authorize the key first.
 type State struct {
@@ -198,9 +204,12 @@ func (s *Service) authorizeEditor(ctx context.Context, m mapping, actor string) 
 func (s *Service) refresh(ctx context.Context, m mapping, target string) error {
 	for range 3 {
 		var generation, desired int64
+		var observedAt time.Time
 		var failure, id string
-		err := s.db.QueryRowContext(ctx, `SELECT generation,desired_revision,failure,COALESCE(record_id::text,'') FROM execution_atom_bindings
- WHERE tenant=$1 AND trigger_id=$2 AND binding=$3 AND model=$4`, m.Tenant, m.TriggerID, m.Binding, m.Model).Scan(&generation, &desired, &failure, &id)
+		err := s.db.QueryRowContext(ctx, `SELECT generation,desired_revision,failure,
+			COALESCE(record_id::text,''),clock_timestamp() FROM execution_atom_bindings
+			WHERE tenant=$1 AND trigger_id=$2 AND binding=$3 AND model=$4`,
+			m.Tenant, m.TriggerID, m.Binding, m.Model).Scan(&generation, &desired, &failure, &id, &observedAt)
 		if err != nil {
 			return err
 		}
@@ -216,8 +225,8 @@ func (s *Service) refresh(ctx context.Context, m mapping, target string) error {
 		if o.revision > 0 && o.revision < desired {
 			o.failure = "stale"
 		}
-		err = s.publish(ctx, m, generation, o)
-		if errors.Is(err, execution.ErrConflict) || (err == nil && o.failure == "changed") {
+		err = s.commitObservation(ctx, m, generation, observedAt, o)
+		if errors.Is(err, execution.ErrConflict) || errors.Is(err, errExpiredObservation) || (err == nil && o.failure == "changed") {
 			continue
 		}
 
@@ -229,7 +238,23 @@ func (s *Service) refresh(ctx context.Context, m mapping, target string) error {
 
 // Compare the generation sampled BEFORE hydration, including negative reads.
 // A losing Manager must refetch, even when the other observed a 404.
-func (s *Service) publish(ctx context.Context, m mapping, generation int64, o observation) error {
+func (s *Service) commitObservation(ctx context.Context, m mapping, generation int64, observedAt time.Time, o observation) error {
+	if o.failure != "" {
+		// A refusal only closes the gate. Don't discard an invalidation on
+		// account of the stricter time budget for a positive decision.
+		return s.persist(ctx, m, generation, observedAt, o)
+	}
+	attempt, cancel := context.WithTimeout(ctx, admissionTimeout)
+	defer cancel()
+	err := s.persist(attempt, m, generation, observedAt, o)
+	if err != nil && attempt.Err() != nil && ctx.Err() == nil {
+		return errExpiredObservation
+	}
+
+	return err
+}
+
+func (s *Service) persist(ctx context.Context, m mapping, generation int64, observedAt time.Time, o observation) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -246,7 +271,10 @@ func (s *Service) publish(ctx context.Context, m mapping, generation int64, o ob
 		return err
 	}
 	if o.failure == "" {
-		if err := o.activate(ctx, tx, 3*s.cfg.Interval+30); err != nil {
+		// Anchor the lease to the database timestamp sampled before the
+		// first read. Neither readiness nor a delayed commit buys more time.
+		until := observedAt.Add(time.Duration(3*s.cfg.Interval+30) * time.Second)
+		if err := o.activate(ctx, tx, observedAt, until); err != nil {
 			if !errors.Is(err, execution.ErrConflict) {
 				return err
 			}
@@ -266,7 +294,7 @@ func (s *Service) publish(ctx context.Context, m mapping, generation int64, o ob
 	return tx.Commit()
 }
 
-func (o observation) activate(ctx context.Context, tx *sql.Tx, seconds int) error {
+func (o observation) activate(ctx context.Context, tx *sql.Tx, observedAt, until time.Time) error {
 	k := o.snapshot.Trigger.Key
 	var rev int64
 	var retired bool
@@ -287,13 +315,21 @@ func (o observation) activate(ctx context.Context, tx *sql.Tx, seconds int) erro
 	}
 	// Never replace the operator lifecycle. Only bump the public generation
 	// for a change of revision or a transition out of quarantine.
-	_, err = tx.ExecContext(ctx, `INSERT INTO execution_triggers AS t
- (tenant,trigger_id,latest_revision,desired_revision,active_revision,lifecycle,activation,atom_until)
- VALUES ($1,$2,$3,$3,$3,'active','ready',clock_timestamp()+make_interval(secs=>$4))
- ON CONFLICT (tenant,trigger_id) DO UPDATE SET
- latest_revision=$3,desired_revision=$3,active_revision=$3,atom_until=excluded.atom_until,
- generation=t.generation+CASE WHEN t.active_revision<>$3 OR t.atom_until<=clock_timestamp() THEN 1 ELSE 0 END`,
-		k.Tenant, k.TriggerID, o.revision, seconds)
+	// If a previously live lease lapsed during verification or while
+	// waiting, only a new observation may reopen it. Roll back any staged
+	// version along with the generation change on a missed deadline.
+	var published int64
+	err = tx.QueryRowContext(ctx, `INSERT INTO execution_triggers AS t
+		(tenant,trigger_id,latest_revision,desired_revision,active_revision,lifecycle,activation,atom_until)
+		SELECT $1,$2,$3,$3,$3,'active','ready',$4::timestamptz WHERE $4>clock_timestamp()
+		ON CONFLICT (tenant,trigger_id) DO UPDATE SET
+			latest_revision=$3,desired_revision=$3,active_revision=$3,atom_until=excluded.atom_until,
+			generation=t.generation+CASE WHEN t.active_revision<>$3 OR t.atom_until<=$5 THEN 1 ELSE 0 END
+		WHERE excluded.atom_until>clock_timestamp() AND (t.atom_until<=$5 OR t.atom_until>clock_timestamp())
+		RETURNING active_revision`, k.Tenant, k.TriggerID, o.revision, until, observedAt).Scan(&published)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errExpiredObservation
+	}
 
 	return err
 }

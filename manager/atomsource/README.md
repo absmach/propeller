@@ -124,10 +124,11 @@ the policy's fixed Atom origin. The reader has no status-write privilege.
   creator on create. Protect status transitions with a separate service.
   Only pending rows are eligible. The creator must match any create
   envelope and pass current invoke checks alongside the runner through
-  AuthorizeInput. Recovery uses the Cedar-protected creator even without
-  an envelope. EventTime is the Manager admission time. A committed
-  command marker survives receipt cleanup. Keep keys unique permanently.
-  Recheck dispatch and effect authority at their own boundaries.
+  AuthorizeInput. The service repeats this check after a second scoped
+  read confirms the command is unchanged. Recovery uses the Cedar-protected
+  creator even without an envelope. EventTime is the Manager admission
+  time. A committed command marker survives receipt cleanup. Keep keys
+  unique permanently.
 
 ## Recovery and operations
 
@@ -145,9 +146,19 @@ lease duration and allow for credential introspection in Atom's admin
 rate limit. Delivery is acknowledged after durable progress.
 Redelivery between progress and the event marker repeats an idempotent
 refresh. PostgreSQL compares the pre-read generation on publication.
-No remote request holds a database lock. Duplicate command acceptance
-and run creation share a transaction. Retain event markers and command
-keys independently of payload retention and budget for their growth.
+PostgreSQL timestamps each rule observation before the first read. The
+lease ends three intervals plus 30 seconds after that timestamp. If the
+observation expires or a live lease lapses during verification or a lock
+wait, the source must read and authorize the rule again. After an allow
+decision, rule publication and command admission each have a two-second
+database budget including pool and lock waits. A timeout requires fresh
+verification on retry. No remote request holds a database lock. Atom
+grants can still change after verification, so dispatch and action checks
+remain necessary.
+
+Command deduplication and run creation share a transaction. Retain event
+markers and command keys independently of payload retention and budget
+for their growth.
 
 For #334 prefilter the index on `lifecycle='active' AND (atom_until IS NULL OR atom_until
 > statement_timestamp())`. Revalidate selections through ActiveInTx and
@@ -159,7 +170,7 @@ lock the trigger and attempt before comparing the exact dispatch time
 with both leases. The scheduler checks
 ActiveInTx before accepting an occurrence. A known failure closes the
 gate immediately on commit. Broker loss or removal of every reconciler
-lets the last lease expire after three intervals plus 30 seconds. The
+lets the last lease expire at its original deadline. The
 interval is 1–3600 seconds. Pause before removing mappings or downgrading
 and stop older Managers that cannot enforce migration 004.
 

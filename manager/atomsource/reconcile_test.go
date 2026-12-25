@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/absmach/propeller/pkg/execution"
 	"github.com/absmach/propeller/pkg/execution/authz"
@@ -115,8 +116,37 @@ func TestEditorRevokedDuringReadiness(t *testing.T) {
 	}
 }
 
-func TestCommandPageShrinksWithoutSkipping(t *testing.T) {
+func TestEditorRevokedDuringPublication(t *testing.T) {
 	t.Parallel()
+	ctx, snap := t.Context(), example(t)
+	snap.Trigger.RunAs = uuid.NewString()
+	m := mapping{
+		Key: snap.Trigger.Key, Model: "Setting", Binding: "settings", Actor: "owner",
+		Rule: &rule{ID: uuid.NewString(), Revision: "version", Enabled: "enabled", snapshot: snap},
+	}
+	row := object{"id": m.Rule.ID, "version": 7, "owner": uuid.NewString(), "enabled": true}
+	var denied atomic.Value
+	svc := testSource(t, snap, &denied, func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(row)
+	}, ready{})
+	require.NoError(t, svc.register(ctx, m))
+	require.NoError(t, svc.refresh(ctx, m, m.Rule.ID))
+	_, err := svc.registry.Active(ctx, m.Key)
+	require.NoError(t, err)
+
+	// Hold the trigger after the allow decision until its live lease lapses.
+	// The retry must observe the revocation before reopening the gate.
+	expireDuringWait(t, svc.db, func() { denied.Store("edit") }, func() { err = svc.refresh(ctx, m, m.Rule.ID) })
+	require.NoError(t, err)
+	state, err := Status(ctx, svc.db, m.Key)
+	require.NoError(t, err)
+	require.Equal(t, State{DesiredRevision: 7, Failure: "denied"}, state)
+	_, err = svc.registry.Active(ctx, m.Key)
+	require.ErrorIs(t, err, execution.ErrInactive)
+}
+
+func commandSource(t *testing.T, denied *atomic.Value, app http.HandlerFunc) (*Service, mapping) {
+	t.Helper()
 	ctx, snap := t.Context(), example(t)
 	snap.Trigger.RunAs = uuid.NewString()
 	snap.Trigger.Source = execution.Source{Type: "atom", Binding: "settings"}
@@ -125,6 +155,62 @@ func TestCommandPageShrinksWithoutSkipping(t *testing.T) {
 		Key: snap.Trigger.Key, Model: "Job", Binding: "settings", Actor: "creator", Fields: map[string]string{"temperature": "amount"},
 		Command: &command{State: "state", Pending: "pending", Key: "request"},
 	}
+	svc := testSource(t, snap, denied, app, ready{})
+	reg, ok := svc.registry.(*execution.PostgresRegistry)
+	require.True(t, ok)
+	snap.Trigger.OnTrue = nil
+	st, err := reg.Save(ctx, m.Key, 0, snap)
+	require.NoError(t, err)
+	_, err = reg.Activate(ctx, m.Key, st.Generation, 7)
+	require.NoError(t, err)
+
+	return svc, m
+}
+
+func TestCommandRevokedDuringFinalRead(t *testing.T) {
+	t.Parallel()
+	ctx, id, actor := t.Context(), uuid.NewString(), uuid.NewString()
+	var denied atomic.Value
+	var reads atomic.Int32
+	svc, m := commandSource(t, &denied, func(w http.ResponseWriter, _ *http.Request) {
+		if reads.Add(1) == 2 {
+			denied.Store("invoke")
+		}
+		_ = json.NewEncoder(w).Encode(object{"id": id, "state": "pending", "creator": actor, "request": id, "amount": 33})
+	})
+	check := func(want int) {
+		t.Helper()
+		var commands, runs int
+		require.NoError(t, svc.db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM execution_atom_commands),
+			(SELECT count(*) FROM execution_runs)`).Scan(&commands, &runs))
+		require.Equal(t, want, commands)
+		require.Equal(t, want, runs)
+	}
+	require.ErrorIs(t, svc.submit(ctx, m, id, actor), execution.ErrUnapproved)
+	check(0)
+	denied.Store("")
+
+	// A fresh allow must not survive an unbounded wait for the trigger.
+	guard, err := svc.db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = guard.Rollback() }()
+	_, err = guard.ExecContext(ctx, "SELECT 1 FROM execution_triggers FOR UPDATE")
+	require.NoError(t, err)
+	attempt, cancel := context.WithTimeout(ctx, admissionTimeout+5*time.Second)
+	defer cancel()
+	require.ErrorIs(t, svc.submit(attempt, m, id, actor), context.DeadlineExceeded)
+	require.NoError(t, attempt.Err())
+	require.NoError(t, guard.Rollback())
+	check(0)
+
+	require.NoError(t, svc.submit(ctx, m, id, ""))
+	require.NoError(t, svc.submit(ctx, m, id, actor))
+	check(1)
+}
+
+func TestCommandPageShrinksWithoutSkipping(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
 	ids := make([]string, 5)
 	for i := range ids {
 		ids[i] = uuid.NewString()
@@ -136,7 +222,7 @@ func TestCommandPageShrinksWithoutSkipping(t *testing.T) {
 	row := func(id string) object {
 		return object{"id": id, "state": "pending", "creator": actor, "request": id, "amount": 33}
 	}
-	svc := testSource(t, snap, new(atomic.Value), func(w http.ResponseWriter, r *http.Request) {
+	svc, m := commandSource(t, new(atomic.Value), func(w http.ResponseWriter, r *http.Request) {
 		var q struct {
 			ID    string
 			Limit int
@@ -167,14 +253,7 @@ func TestCommandPageShrinksWithoutSkipping(t *testing.T) {
 			items = append(items, item)
 		}
 		_ = enc.Encode(object{"items": items})
-	}, ready{})
-	reg, ok := svc.registry.(*execution.PostgresRegistry)
-	require.True(t, ok)
-	snap.Trigger.OnTrue = nil
-	st, err := reg.Save(ctx, m.Key, 0, snap)
-	require.NoError(t, err)
-	_, err = reg.Activate(ctx, m.Key, st.Generation, 7)
-	require.NoError(t, err)
+	})
 	svc.cfg.PageSize, svc.cfg.Pages = 8, 2
 	check := func(cursor string, runs int) {
 		var last string

@@ -71,6 +71,17 @@ func database(t *testing.T) *sql.DB {
 	return db
 }
 
+// Storage tests supply synthetic observations directly. Use the same
+// PostgreSQL clock as the real pre-hydration generation read.
+func (s *Service) publish(ctx context.Context, m mapping, generation int64, o observation) error {
+	var observedAt time.Time
+	if err := s.db.QueryRowContext(ctx, "SELECT clock_timestamp()").Scan(&observedAt); err != nil {
+		return err
+	}
+
+	return s.commitObservation(ctx, m, generation, observedAt, o)
+}
+
 func example(t *testing.T) execution.Snapshot {
 	t.Helper()
 	data, err := os.ReadFile("../../pkg/execution/example.json")
@@ -141,7 +152,15 @@ func TestSourceFences(t *testing.T) {
 	install, err := registry.PrepareAtom(ctx, snap)
 	require.NoError(t, err)
 	obs := observation{snapshot: snap, revision: 7, install: install}
-	require.NoError(t, svc.publish(ctx, m, 0, obs))
+	svc.cfg.Interval = 1
+	var now, until time.Time
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT clock_timestamp()").Scan(&now))
+	require.ErrorIs(t, svc.commitObservation(ctx, m, 0, now.Add(-time.Hour), obs), errExpiredObservation)
+	_, err = registry.Status(ctx, key)
+	require.ErrorIs(t, err, execution.ErrNotFound)
+	require.NoError(t, svc.commitObservation(ctx, m, 0, now.Add(-5*time.Second), obs))
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT atom_until FROM execution_triggers").Scan(&until))
+	require.Equal(t, now.Add(28*time.Second), until)
 	require.NoError(t, svc.Reserve(ctx))
 	require.NoError(t, svc.publish(ctx, m, 1, observation{failure: "unavailable"}))
 	require.ErrorIs(t, svc.publish(ctx, m, 1, obs), execution.ErrConflict)
@@ -167,7 +186,7 @@ func TestSourceFences(t *testing.T) {
 	require.NoError(t, err)
 	st, err = registry.SetLifecycle(ctx, key, st.Generation, execution.Paused)
 	require.NoError(t, err)
-	expireDuringWait(t, db, func() { _, err = registry.SetLifecycle(ctx, key, st.Generation, execution.Active) })
+	expireDuringWait(t, db, nil, func() { _, err = registry.SetLifecycle(ctx, key, st.Generation, execution.Active) })
 	require.ErrorIs(t, err, execution.ErrConflict)
 	st, err = registry.Status(ctx, key)
 	require.NoError(t, err)
@@ -244,7 +263,7 @@ func TestSourceHoldFencesDispatchAndEffects(t *testing.T) {
 	tx, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
-	expireDuringWait(t, db,
+	expireDuringWait(t, db, nil,
 		func() { assignErr = store.Assign(ctx, batch[1].Token, worker) },
 		func() { sendErr = store.BeginAction(ctx, effects[0].Token, run.Action.Key) },
 		func() { _, activeErr = execution.ActiveInTx(ctx, tx, key) },
@@ -292,7 +311,7 @@ func TestConfigTrust(t *testing.T) {
 
 // Assert that every operation is actually blocked before expiry. Release
 // the row only after the database clock crosses the lease boundary.
-func expireDuringWait(t *testing.T, db *sql.DB, ops ...func()) {
+func expireDuringWait(t *testing.T, db *sql.DB, blocked func(), ops ...func()) {
 	t.Helper()
 	ctx := t.Context()
 	_, err := db.ExecContext(ctx, `UPDATE execution_triggers SET atom_until=clock_timestamp()+interval '1 second'`)
@@ -313,6 +332,9 @@ func expireDuringWait(t *testing.T, db *sql.DB, ops ...func()) {
 		return db.QueryRowContext(ctx, `SELECT count(*) FROM pg_stat_activity CROSS JOIN execution_triggers
  WHERE $1=ANY(pg_blocking_pids(pid)) AND query_start < atom_until`, pid).Scan(&count) == nil && count == len(ops)
 	}, 2*time.Second, 10*time.Millisecond)
+	if blocked != nil {
+		blocked()
+	}
 	require.Eventually(t, func() bool {
 		var expired bool
 

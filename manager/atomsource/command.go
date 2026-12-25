@@ -65,7 +65,15 @@ func (s *Service) submit(ctx context.Context, m mapping, id, origin string) erro
 		return execution.ErrConflict
 	}
 
-	return s.accept(ctx, snap.Trigger, in, id)
+	// The final point read rechecks the reader, not the creator or
+	// runner. Revalidate all three before opening the short transaction.
+	if err := s.auth.AuthorizeInput(bg, snap.Trigger, in); err != nil {
+		return err
+	}
+	attempt, cancel := context.WithTimeout(ctx, admissionTimeout)
+	defer cancel()
+
+	return s.accept(attempt, snap.Trigger, in, id)
 }
 
 func (s *Service) accept(ctx context.Context, t execution.Trigger, in execution.Input, id string) error {
